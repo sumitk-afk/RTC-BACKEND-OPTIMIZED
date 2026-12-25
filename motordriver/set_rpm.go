@@ -28,6 +28,18 @@ func setRpm(masterDevice *MasterDevice, rpm int) error {
 			"cannot set velocity setpoint (PDO mandatory in this build)")
 	}
 
+    if nativeLiveActive.Load() {
+        profileVel := uint32(scaledRPM)
+        if scaler, ok := masterDevice.Driver.(profileVelocityScaler); ok {
+            profileVel = scaler.ScaleProfileVelocity(scaledRPM, masterDevice)
+        }
+        if err := nativeLiveWriteSDO(masterDevice, nativeLiveSDOVelocity, profileVel); err != nil { return err }
+        masterDevice.desiredTargetVelocity.Store(int32(scaledRPM))
+        logger.Info("[PDO-NATIVE-LIVE] 0x6081 acknowledged: ", profileVel)
+        doneDriverAction()
+        return nil
+    }
+
 	// 1. Update the PDO cache (0x60FF) used exclusively for Manual Jog moves
 	masterDevice.desiredTargetVelocity.Store(int32(scaledRPM))
 	logger.Info("[PDO] setRpm: velocity setpoint cached for Jog. scaledRPM:", scaledRPM, "driver:", masterDevice.Name)
@@ -53,7 +65,11 @@ func setRpm(masterDevice *MasterDevice, rpm int) error {
 		}
 		armed := false
 		for i := 0; i < 10; i++ {
+			if !nativeMasterAccess.enter() {
+				return fmt.Errorf("setRpm: master stopping or retired")
+			}
 			rc := int(C.trigger_profile_vel_request(masterDevice.PdoVelSdoReq, C.uint32_t(profileVel)))
+			nativeMasterAccess.leave()
 			if rc == 0 {
 				armed = true
 				break
@@ -95,7 +111,11 @@ func setRpm(masterDevice *MasterDevice, rpm int) error {
 			// ecrt_master_receive() on every 1ms cyclic tick).
 			deadline := time.Now().Add(100 * time.Millisecond)
 			for time.Now().Before(deadline) {
+				if !nativeMasterAccess.enter() {
+					return fmt.Errorf("setRpm: master stopping or retired")
+				}
 				state := int(C.get_profile_vel_state(masterDevice.PdoVelSdoReq))
+				nativeMasterAccess.leave()
 				if state == 1 { // EC_REQUEST_SUCCESS
 					logger.Info("[PDO] setRpm: Profile Velocity (0x6081) ACKed by drive. scaledRPM:", scaledRPM, "profileVel:", profileVel)
 					break

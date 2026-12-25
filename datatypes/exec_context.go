@@ -2,6 +2,7 @@ package datatypes
 
 import (
 	"EtherCAT/channels"
+	"fmt"
 	"regexp"
 	"strconv"
 	"sync"
@@ -37,6 +38,15 @@ func (c *ExecutionController) Begin() uint64 {
 	c.generation++
 	c.running = true
 	return c.generation
+}
+
+// Finish retires only the matching run. A stale completion cannot retire a later run.
+func (c *ExecutionController) Finish(runID uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running && c.generation == runID {
+		c.running = false
+	}
 }
 
 // Cancel stops the active execution but preserves its resume position.
@@ -143,6 +153,39 @@ type ExecutionContext struct {
 	// DestinationPosition float64 /* Calculate and keeps the destination postion, this will be used to identify whether POT or NOT limit breach */
 }
 
+// SubmitProgramAction bounds queue submission and tags each program request
+// so the action listener can reject it after cancellation.
+func (e *ExecutionContext) SubmitProgramAction(action channels.DriverAction) bool {
+	if channels.ResetActive() || channels.EmergencyActive() ||
+		(e.RunID != 0 && !ExecController.IsCurrent(e.RunID)) {
+		e.StopExecution = true
+		channels.NotifyCmdComplete()
+		return false
+	}
+	action.ProgramRunID = e.RunID
+	if !channels.SendDriverAction(action) {
+		e.Err = fmt.Errorf("driver action queue unavailable: %s", action.Action)
+		channels.NotifyCmdComplete()
+		return false
+	}
+	return true
+}
+
+// WaitForProgramAction retains compatibility with non-production plugin tests.
+func (e *ExecutionContext) WaitForProgramAction() bool {
+	if e.RunID == 0 {
+		channels.WaitTillCmdComplete()
+		return !e.StopExecution
+	}
+	ok := channels.WaitProgramCompletion(func() bool {
+		return channels.ResetActive() || channels.EmergencyActive() || !ExecController.IsCurrent(e.RunID)
+	})
+	if !ok {
+		e.StopExecution = true
+	}
+	return ok
+}
+
 // MoveNextLine update the next line to execute.
 func (e *ExecutionContext) MoveNextLine() {
 	if !e.WaitingForECS {
@@ -226,7 +269,14 @@ func (e *ExecutionContext) WaitExecuteNextCommand() {
 		return
 	}
 	channels.OpenSingleModeChannel()
-	channels.WaitTillSingleModeComplete()
+	if e.RunID != 0 && !ExecController.IsCurrent(e.RunID) {
+		channels.ReleaseSingleModeWait()
+	}
+	if !channels.WaitTillSingleModeComplete() {
+		// Released by Stop/Reset/Emergency, not by "next line": the program
+		// must stop here, even though Reset already cleared StopExecution.
+		e.StopExecution = true
+	}
 }
 
 //DeActivateTrialMode deactivate trial mode and command handlers will send commands to

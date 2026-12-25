@@ -76,6 +76,7 @@ func TestListenSystemReset_InitialisesChannel(t *testing.T) {
 }
 
 func TestPerformSysReset_NilChannel_DoesNotPanic(t *testing.T) {
+	t.Cleanup(channels.EndReset)
 	settings.SetDriverSettings("A", settings.DriverSettings{})
 	restore := setMasterDevicesForTest() // no devices -> loop is skipped
 	defer restore()

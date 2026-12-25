@@ -30,6 +30,22 @@ type Client struct {
 
 var connectedClients ConnectedClientList
 
+// clientsMu guards connectedClients.Clients. Screens connect and disconnect
+// on socket goroutines while every UI message is sent from its own
+// goroutine. Removing a client shifted the slice in place under a running
+// send, so another screen could be skipped and miss a reply such as
+// reset_done (HMI locked).
+var clientsMu sync.RWMutex
+
+// snapshotClients returns a copy that can be ranged over safely.
+func snapshotClients() []Client {
+	clientsMu.RLock()
+	defer clientsMu.RUnlock()
+	out := make([]Client, len(connectedClients.Clients))
+	copy(out, connectedClients.Clients)
+	return out
+}
+
 func init() {
 	channels.BroadCastUIChannel = make(chan channels.SocketMessage, 100)
 }
@@ -132,7 +148,9 @@ func socketEventsCreator(server *gosocketio.Server) {
 	server.On(gosocketio.OnConnection, func(c *gosocketio.Channel) {
 		logger.Debug("new client connected, client id:", c.Id())
 		client := Client{Channel: c, ID: c.Id()}
+		clientsMu.Lock()
 		connectedClients.Clients = append(connectedClients.Clients, client)
+		clientsMu.Unlock()
 
 		emitCurrentDriveAlarm(c)
 
@@ -189,7 +207,7 @@ func socketEventsCreator(server *gosocketio.Server) {
 			c.Id(),
 		)
 
-		for _, cl := range connectedClients.Clients {
+		for _, cl := range snapshotClients() {
 			cl.Channel.Emit(
 				"jog_feed_update",
 				jogFeedStatus{JogFeed: getCurrentJogFeed()},
@@ -268,7 +286,9 @@ func socketEventsCreator(server *gosocketio.Server) {
 				// ================= END FEATURE 2 =============
 			}
 
-			channels.DriverActionChannel <- driverAction
+			if !channels.SendDriverAction(driverAction) {
+				logger.Error("[JOG] command queue busy - jog start ignored")
+			}
 
 		} else {
 
@@ -284,7 +304,10 @@ func socketEventsCreator(server *gosocketio.Server) {
 				DriveName: msg.DriveName,
 			}
 
-			channels.DriverActionChannel <- driverAction
+			if !channels.SendDriverAction(driverAction) {
+				// Never leave the table jogging because the queue is busy.
+				motor.ZeroJogSpeedNow("JOG RELEASED (queue busy)")
+			}
 		}
 	})
 
@@ -315,7 +338,15 @@ func socketEventsCreator(server *gosocketio.Server) {
 		if msg.Direction <= 0 {
 			direction = -1
 		}
-		channels.NotifyMotorDriver("STEP_MODE", fmt.Sprintf("%f", msg.Position2), msg.DriveName, direction)
+		if !channels.SendDriverAction(channels.DriverAction{
+			Action:    "STEP_MODE",
+			Value:     fmt.Sprintf("%f", msg.Position2),
+			DriveName: msg.DriveName,
+			Direction: direction,
+		}) {
+			logger.Error("[STEP] command queue busy - step ignored")
+			channels.StepModeComplete() // unlock the step button
+		}
 	})
 
 	server.On("execute", func(c *gosocketio.Channel, msg channels.SocketMessage) {
@@ -440,7 +471,7 @@ func socketEventsCreator(server *gosocketio.Server) {
 			}
 
 			// Force every UI switch back to OFF.
-			for _, cl := range connectedClients.Clients {
+			for _, cl := range snapshotClients() {
 				cl.Channel.Emit("rs232_status", rs232Status{Data: "0"})
 			}
 
@@ -464,7 +495,7 @@ func socketEventsCreator(server *gosocketio.Server) {
 		}
 
 		// Broadcast updated status to all connected clients.
-		for _, cl := range connectedClients.Clients {
+		for _, cl := range snapshotClients() {
 			cl.Channel.Emit("rs232_status", rs232Status{Data: data})
 		}
 	})
@@ -481,17 +512,20 @@ func executeProgram(fileName string) {
 func uiBradcastMessageListner() {
 	for {
 		msg := <-channels.BroadCastUIChannel
-		if len(connectedClients.Clients) >= 0 {
-			if msg.Alarm == "" {
-				go Send(msg)
-			} else {
-				go sendAlarm(msg)
-			}
+		// Sent here, one after the other, so the screen gets messages in the
+		// order they happened (e.g. an alarm, then "No Alarms"). Emit only
+		// queues the message and never blocks.
+		if msg.Alarm == "" {
+			Send(msg)
+		} else {
+			sendAlarm(msg)
 		}
 	}
 }
 
 func removeClient(id string) {
+	clientsMu.Lock()
+	defer clientsMu.Unlock()
 	for i, client := range connectedClients.Clients {
 		if client.ID == id {
 			connectedClients.Clients = append(connectedClients.Clients[:i], connectedClients.Clients[i+1:]...)
@@ -502,7 +536,7 @@ func removeClient(id string) {
 }
 
 func Send(message channels.SocketMessage) {
-	for _, client := range connectedClients.Clients {
+	for _, client := range snapshotClients() {
 		if message.Event == "drive_error_code" {
 			// SocketMessage.Code is `omitempty`, so a cleared error (code 0)
 			// would reach the UI with no "code" field at all and the Drive
@@ -519,10 +553,12 @@ func Send(message channels.SocketMessage) {
 
 func sendAlarm(message channels.SocketMessage) {
 	if !strings.Contains(message.Alarm, "No Alarms") {
-		channels.WriteCommandExecInput("stop_prog_exec", "")
+		// In the background: this may wait (bounded) for the executor and
+		// must not hold up the UI messages behind it.
+		go channels.WriteCommandExecInput("stop_prog_exec", "")
 	}
 	logger.Trace("send alarm to ui", message.Alarm)
-	for _, client := range connectedClients.Clients {
+	for _, client := range snapshotClients() {
 		client.Channel.Emit(message.Event, message.Alarm)
 	}
 }

@@ -32,6 +32,7 @@ type MasterDevice struct {
 
 	FaultResetMu sync.Mutex
 	SDOExclusive atomic.Bool
+	nativePDOOperational atomic.Bool
 
 	// ── Phase 4: per-device PDO state ──────────────────────────────────────
 	//
@@ -102,6 +103,7 @@ type MasterDevice struct {
 	// sequence (see priority_actions.go).
 	seqToken atomic.Uint64
 	pdoWKCSeenComplete atomic.Bool
+	pdoLastCompleteNanos atomic.Int64
 	pdoWKCLastState    atomic.Int32
 	pdoWKCLastLogNanos atomic.Int64
 	pdoWKCBadRun       atomic.Int32 // consecutive non-COMPLETE cycles
@@ -211,6 +213,10 @@ func SDODownload(master *C.ec_master_t, position int, step ethercatDevice.Step) 
 
 	var uploadErr error
 	for retry := 0; retry < 5; retry++ {
+		abortCode = 0
+		if !nativeMasterAccess.enter() {
+			return errors.New("SDODownload: master stopping or retired")
+		}
 		result := C.sdo_download(
 			master,
 			C.uint16_t(position),
@@ -220,11 +226,12 @@ func SDODownload(master *C.ec_master_t, position int, step ethercatDevice.Step) 
 			dataSize,
 			(*C.uint32_t)(unsafe.Pointer(&abortCode)),
 		)
+		nativeMasterAccess.leave()
 		if result >= 0 {
 			uploadErr = nil
 			break
 		}
-		uploadErr = fmt.Errorf("SDODownload failed for step %q (retry %d)", step.Name, retry)
+		uploadErr = fmt.Errorf("SDODownload failed for step %q (attempt %d, ret=%d, abort=0x%08X)", step.Name, retry+1, int(result), uint32(abortCode))
 		time.Sleep(2 * time.Millisecond)
 		logger.Info("SDODownload retry", step.Name, "attempt", retry+1)
 	}
@@ -252,57 +259,78 @@ func runSDOOperation(master *C.ec_master_t, position int, operation ethercatDevi
 	}
 }
 
+// readSDOOnce performs one native read; it does not retry or decode values.
+// Clear the output buffer before every attempt, including short-object reads.
+func readSDOOnce(master *C.ec_master_t, position int, index uint16, subindex uint8, data *C.uint8_t, size C.size_t) error {
+	if !nativeMasterAccess.enter() {
+		return errors.New("readSDOOnce: master stopping or retired")
+	}
+	defer nativeMasterAccess.leave()
+	var abortCode C.uint32_t
+	C.memset(unsafe.Pointer(data), 0, size)
+	ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(index), C.uint8_t(subindex), data, size, &abortCode)
+	if ret < 0 || abortCode != 0 {
+		return &sdoReadError{position: position, index: index, subindex: subindex, ret: int(ret), abort: uint32(abortCode)}
+	}
+	return nil
+}
+
+// Only pre-activation reads gain retries; the existing active-PDO SDO
+// paths retain their single-attempt behavior.
+func uploadSDORead(master *C.ec_master_t, position int, index uint16, subindex uint8, data *C.uint8_t, size C.size_t) error {
+	read := func() error {
+		return readSDOOnce(master, position, index, subindex, data, size)
+	}
+	if IsPDOActive() {
+		return read()
+	}
+	return retryStartupSDORead(read, time.Sleep, logStartupSDOReadRetry)
+}
+
+func logStartupSDOReadRetry(attempt int, err error) {
+	logger.Warn(fmt.Sprintf("[STARTUP-SDO] read retry %d/%d: %v", attempt, startupSDOReadAttempts-1, err))
+}
+
 // SDOUpload performs an ecrt_master_sdo_upload read from the drive.
 // Uses correctly sized buffers for each data type so multi-byte
 // reads are not silently truncated.
 func SDOUpload(master *C.ec_master_t, position int, step ethercatDevice.Step) (int32, error) {
-	abortCode := 0
 	var toReturn int32
 
 	switch step.DataType {
 	case "U32":
 		var v C.uint32_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.uint32Size(), (*C.uint32_t)(unsafe.Pointer(&abortCode)))
-		if ret < 0 {
-			return 0, fmt.Errorf("SDOUpload U32 failed: %s", C.GoString(C.strerror(-ret)))
+		err := uploadSDORead(master, position, uint16(step.Address), uint8(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)), C.uint32Size())
+		if err != nil {
+			return 0, err
 		}
 		toReturn = int32(v)
 	case "U16":
 		var v C.uint16_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.uint16Size(), (*C.uint32_t)(unsafe.Pointer(&abortCode)))
-		if ret < 0 {
-			return 0, fmt.Errorf("SDOUpload U16 failed: %s", C.GoString(C.strerror(-ret)))
+		err := uploadSDORead(master, position, uint16(step.Address), uint8(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)), C.uint16Size())
+		if err != nil {
+			return 0, err
 		}
 		toReturn = int32(v)
 	case "I32":
 		var v C.int32_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.int32Size(), (*C.uint32_t)(unsafe.Pointer(&abortCode)))
-		if ret < 0 {
-			return 0, fmt.Errorf("SDOUpload I32 failed: %s", C.GoString(C.strerror(-ret)))
+		err := uploadSDORead(master, position, uint16(step.Address), uint8(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)), C.int32Size())
+		if err != nil {
+			return 0, err
 		}
 		toReturn = int32(v)
 	case "I16":
 		var v C.int16_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.int16Size(), (*C.uint32_t)(unsafe.Pointer(&abortCode)))
-		if ret < 0 {
-			return 0, fmt.Errorf("SDOUpload I16 failed: %s", C.GoString(C.strerror(-ret)))
+		err := uploadSDORead(master, position, uint16(step.Address), uint8(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)), C.int16Size())
+		if err != nil {
+			return 0, err
 		}
 		toReturn = int32(v)
 	default: // U8 / I8 / UINT / fallback
 		var v C.uint8_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.uint8Size(), (*C.uint32_t)(unsafe.Pointer(&abortCode)))
-		if ret < 0 {
-			return 0, fmt.Errorf("SDOUpload U8 failed: %s", C.GoString(C.strerror(-ret)))
+		err := uploadSDORead(master, position, uint16(step.Address), uint8(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)), C.uint8Size())
+		if err != nil {
+			return 0, err
 		}
 		toReturn = int32(v)
 	}
@@ -315,6 +343,10 @@ func SDOUpload(master *C.ec_master_t, position int, step ethercatDevice.Step) (i
 
 // DrivePosition reads a drive parameter using drivePosition (SDO upload wrapper).
 func DrivePosition(master *C.ec_master_t, position int, step ethercatDevice.Step) (int32, error) {
+	if !nativeMasterAccess.enter() {
+		return 0, errors.New("DrivePosition: master stopping or retired")
+	}
+	defer nativeMasterAccess.leave()
 	valueToWrite, errValue := step.GetValue()
 	if errValue != nil {
 		return 0, errValue
@@ -533,19 +565,18 @@ func (d *MasterDevice) setAbsSetupError(msg string) {
 // Pre-activation only — after activation call the per-device PDOStatus field.
 func sdoReadStatusword(master *C.ec_master_t, position int) (uint16, error) {
 	var v C.uint16_t
-	var abortCode C.uint32_t
-	ret := C.sdo_upload(
-		master,
-		C.uint16_t(position),
-		0x6041,
-		0x00,
-		(*C.uint8_t)(unsafe.Pointer(&v)),
-		C.uint16Size(),
-		&abortCode,
-	)
-	if ret < 0 {
-		return 0, fmt.Errorf("sdoReadStatusword: sdo_upload failed ret=%d abort=0x%08X",
-			int(ret), uint32(abortCode))
+	read := func() error {
+		err := readSDOOnce(master, position, 0x6041, 0x00, (*C.uint8_t)(unsafe.Pointer(&v)), C.uint16Size())
+		if err != nil {
+			return err
+		}
+		if !startupStatusKnown(uint16(v)) {
+			return fmt.Errorf("%w: slave=%d sw=0x%04X", errStartupStatusNotReady, position, uint16(v))
+		}
+		return nil
+	}
+	if err := retryStartupSDORead(read, time.Sleep, logStartupSDOReadRetry); err != nil {
+		return 0, fmt.Errorf("sdoReadStatusword: %w", err)
 	}
 	return uint16(v), nil
 }
@@ -553,6 +584,10 @@ func sdoReadStatusword(master *C.ec_master_t, position int) (uint16, error) {
 // sdoWriteControlword writes CiA-402 object 0x6040 (controlword) via SDO.
 // Pre-activation only — after activation the PDO cyclic task owns 0x6040.
 func sdoWriteControlword(master *C.ec_master_t, position int, cw uint16) error {
+	if !nativeMasterAccess.enter() {
+		return errors.New("sdoWriteControlword: master stopping or retired")
+	}
+	defer nativeMasterAccess.leave()
 	v := C.uint16_t(cw)
 	var abortCode C.uint32_t
 	ret := C.sdo_download(

@@ -54,15 +54,21 @@ if strings.HasPrefix(strings.ToUpper(cmd.Cmd), "B") {
 
 		channels.OpenWaitChannel()
 		setWorkOffset := channels.DriverAction{Action: "SET_WORK_OFFSET", Value: fmt.Sprintf("%f", setWorkOffset), DriveName: driveName}
-		channels.DriverActionChannel <- setWorkOffset
+		if !execContext.SubmitProgramAction(setWorkOffset) {
+			return results
+		}
 
 		//if this delay is not there then setting the workoffset will take time and destination position will
 		//show without workoffset.
 		time.Sleep(time.Duration(40) * time.Microsecond)
 
 		driverAction := channels.DriverAction{Action: "MOVE_TO_POSITION", Value: posWithOffset, DriveName: driveName}
-		channels.DriverActionChannel <- driverAction
-		channels.WaitTillCmdComplete()
+		if !execContext.SubmitProgramAction(driverAction) {
+			return results
+		}
+		if !execContext.WaitForProgramAction() {
+			return results
+		}
 	}
 	execContext.MoveNextLine()
 	return results

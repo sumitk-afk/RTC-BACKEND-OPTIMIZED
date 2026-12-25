@@ -78,10 +78,14 @@ func (r CommandHandler) Handle(cmd dt.Command, execContext *dt.ExecutionContext)
 			driverAction := channels.DriverAction{Action: "MOVE_TO_POSITION", Value: fmt.Sprintf("%f", degreeDivided)}
 			counter = counter + 1
 			execContext.CurrentLoopCounter = counter
-			channels.DriverActionChannel <- driverAction
+			if !execContext.SubmitProgramAction(driverAction) {
+				return results
+			}
 
 			//wait for the signal back from driver that rotary is moved to position
-			channels.WaitTillCmdComplete()
+			if !execContext.WaitForProgramAction() {
+				return results
+			}
 
 			if cmd.ConsiderInBlockExecution == 1 && counter < execContext.LoopCount {
 				fmt.Println("G17 wait for next block")

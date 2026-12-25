@@ -1,5 +1,9 @@
 package channels
-import "errors"
+import (
+	"errors"
+	"fmt"
+	"time"
+)
 
 /*
 Channel and its type used by motorodriver/motor_action_listener.go to perform any motor driver actions
@@ -71,6 +75,10 @@ type DriverAction struct {
 	DriveName string
 	Value     string
 	Direction int
+	// Nonzero for commands owned by a program run.
+	ProgramRunID uint64
+	ResetStamp uint64
+	HasResetStamp bool
 }
 
 //DriverActionChannel channel used by other modules to perform actions to a driver.
@@ -88,7 +96,37 @@ func NotifyMotorDriver(action ActionType, value string, driveName string, direct
 		return
 	}
 	driverAction := DriverAction{Action: action, DriveName: driveName, Value: value, Direction: direction}
-	DriverActionChannel <- driverAction
+	if !SendDriverAction(driverAction) {
+		fmt.Println("[DRIVER-ACTION] queue full - dropped", action)
+	}
+}
+
+// SendDriverAction queues an action for the drive. It waits at most 2 s:
+// a full queue (action listener stuck) must not freeze the caller - the HMI
+// socket handler, the CMM link or Reset - forever.
+func SendDriverAction(a DriverAction) bool {
+	stamp := ResetStamp()
+	switch a.Action {
+	case STOP_JOG, EMERGENCY, FAST_POWER_OFF, EXIT_DRIVE_LISTENER:
+		// Priority stop and shutdown actions are not rejected by the gate.
+	default:
+		if stamp&1 != 0 {
+			return false
+		}
+		a.ResetStamp = stamp
+		a.HasResetStamp = true
+	}
+	select {
+	case DriverActionChannel <- a:
+		return true
+	default:
+	}
+	select {
+	case DriverActionChannel <- a:
+		return true
+	case <-time.After(2 * time.Second):
+		return false
+	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -105,6 +143,11 @@ func NotifyMotorDriver(action ActionType, value string, driveName string, direct
 // RunProgramFunc is the function called by BPF poller to execute a GM code file.
 // Registered by executors.RegisterRunProgramFunc() at startup.
 var RunProgramFunc func(filePath string) error
+
+// ResetProgramFunc is registered once at startup; reset calls it before
+// rebuilding action channels. It invalidates the run and clears resume state.
+var ResetProgramFunc func()
+var ProgramQuiescedFunc func() bool
 
 var ErrProgramBusy = errors.New(
 	"a program is already executing. Please stop it first",

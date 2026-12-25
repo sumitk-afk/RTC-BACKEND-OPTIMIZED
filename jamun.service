@@ -12,6 +12,10 @@ Environment="LD_LIBRARY_PATH=/home/pi/jamun"
 Type=idle
 ExecStart=/home/pi/jamun/jamun
 ExecStop=/home/pi/jamun/jamun
+# After every stop or crash: GPIO 23/24/25 back to input with pull-up, so the
+# active-LOW relay board switches FIN, ALARM and UNCLAMP OFF (ALARM drops =
+# alarm to the CNC). "+" runs it as root. Older Pi OS without pinctrl: raspi-gpio.
+ExecStopPost=+/bin/sh -c 'if command -v pinctrl >/dev/null 2>&1; then pinctrl set 23,24,25 ip pu; else raspi-gpio set 23,24,25 ip pu; fi'
 Restart=on-failure
 User=pi
 Group=ftpgroup

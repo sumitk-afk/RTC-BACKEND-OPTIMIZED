@@ -16,8 +16,9 @@ import (
 	"EtherCAT/licensechecker"
 	"EtherCAT/logger"
 
-	//"runtime"
+	"runtime"
 	motor "EtherCAT/motordriver"
+	statusnotifier "EtherCAT/motordriver/statusnotifier"
 	"EtherCAT/restapi"
 	settings "EtherCAT/settings"
 	"EtherCAT/systemupdate"
@@ -38,6 +39,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	//"encoding/binary"
@@ -58,6 +60,11 @@ var BuildTime string
 var wait chan bool
 
 func main() {
+	nativePDOTest := len(os.Args) > 1 && strings.EqualFold(os.Args[1], "--native-pdo-test")
+	if nativePDOTest && len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: jamun --native-pdo-test (no additional arguments)")
+		os.Exit(2)
+	}
 	envSetting := settings.GetEnvSettings()
 	LogLevel = envSetting.LogLevel
 	RelChannel = envSetting.ReleaseChannel
@@ -76,7 +83,7 @@ func main() {
 		}
 	}
 
-	if (len(os.Args)) > 1 {
+	if !nativePDOTest && len(os.Args) > 1 {
 		sysArg := strings.ToLower(os.Args[1])
 		exit := processSytemParm(sysArg)
 		if exit {
@@ -91,22 +98,76 @@ func main() {
 	logger.Info("Release channel:", RelChannel)
 	logger.Info("Log level: ", LogLevel)
 
-	if envSetting.HotSpotOnStart {
+	if !nativePDOTest && envSetting.HotSpotOnStart {
 		logger.Info("starting hotspot")
 		h := hotspot.NewHotspot()
 		h.Create()
 	}
-	setupCloseHandler()
+	setupCloseHandler(nativePDOTest)
 
-	_ = settings.LoadDriverSettings()
+	if err := settings.LoadDriverSettings(); err != nil {
+		logger.Warn("[STARTUP] driver settings read warning: ", err)
+		if len(settings.GetAllSettings()) == 0 {
+			os.Exit(1)
+		}
+	}
 	logger.Info("loaded driver settings")
 
-	go socket.Start()
+	// Reuse the Phase 1 admission epoch, without launching a reset worker.
+	// Reject queued motion throughout initialization, including from a
+	// reconnecting UI. The gate remains closed on any startup failure.
+	if !channels.BeginReset() {
+		logger.Error("[STARTUP] could not close command admission")
+		os.Exit(1)
+	}
+	// A blocking native mailbox/activation call can outlive Go's polling
+	// deadlines. The installed service will restart the process if startup
+	// itself stalls. Keep admission closed throughout that failure.
+	var startupDone atomic.Bool
+	startupWatchdog := time.AfterFunc(90*time.Second, func() {
+		if startupDone.CompareAndSwap(false, true) {
+			logger.Error("[STARTUP] watchdog timeout (90s); restarting process with motion admission closed")
+			os.Exit(1)
+		}
+	})
+	if !nativePDOTest {
+		go socket.Start()
+	}
 
 	licErr := licensechecker.CheckLicense(true)
 	if licErr != nil {
 		logger.Error(licErr)
-		return
+		os.Exit(1)
+	}
+
+	if nativePDOTest {
+		logger.Info("[PDO-NATIVE] test-only CLI: frontend, motion, CMM, RS232, ECS, BPF and GPIO listeners not started")
+		if err := motor.InitNativePDOTest(); err != nil {
+			logger.Error("[PDO-NATIVE] startup failed: ", err)
+			os.Exit(1)
+		}
+		if !startupDone.CompareAndSwap(false, true) {
+			os.Exit(1)
+		}
+		startupWatchdog.Stop()
+		if os.Getenv("JAMUN_NATIVE_TEST_GC_STRESS") == "1" {
+			logger.Info("[PDO-NATIVE] diagnostic GC stress enabled: runtime.GC every 10s")
+			go func() {
+				ticker := time.NewTicker(10 * time.Second)
+				defer ticker.Stop()
+				for range ticker.C {
+					logger.Info("[PDO-NATIVE] requesting diagnostic GC")
+					runtime.GC()
+				}
+			}()
+		}
+		// Do NOT EndReset: admission remains closed for this whole process.
+		// Normal signal handler owns requested shutdown. Unexpected native
+		// exit is handled here so a dead test cannot appear healthy.
+		err := <-motor.NativePDOTestFailure()
+		logger.Error("[PDO-NATIVE] ", err)
+		motor.StopPDOCyclic()
+		os.Exit(1)
 	}
 
 	execErr := executors.Initialize()
@@ -114,7 +175,7 @@ func main() {
 	if execErr != nil {
 		logger.Error(execErr)
 		logger.Error("Exiting the system ...........")
-		os.Exit(0)
+		os.Exit(1)
 	}
 
 	// BPF poller runs its GM file through the executor. Must be registered
@@ -126,6 +187,18 @@ func main() {
 		logger.Error("EtherCAT initialization failed:", err)
 		logger.Error("Exiting Jamun so systemd can retry EtherCAT initialization")
 		os.Exit(1)
+	}
+
+	if !startupDone.CompareAndSwap(false, true) {
+		os.Exit(1)
+	}
+	startupWatchdog.Stop()
+	channels.EndReset()
+	logger.Info("[STARTUP] motion admission open; normal drive fault and motion interlocks apply")
+
+	// FIN / ALM to the CNC through Pi GPIO (optional, see envconfig.yaml).
+	if envSetting.GPIOOutputsEnabled {
+		startGPIOOutputs(envSetting)
 	}
 
 	w := webserver.NewWebUI()
@@ -240,7 +313,7 @@ func processSytemParm(sysParm string) bool {
 	return false
 }
 
-func setupCloseHandler() {
+func setupCloseHandler(nativePDOTest bool) {
 	c := make(chan os.Signal, 1)
 	wait = make(chan bool, 1)
 	// SIGINT: Ctrl+C, SIGTERM: service/process stop, SIGHUP: terminal/VS Code close.
@@ -251,7 +324,10 @@ func setupCloseHandler() {
 		sig := <-c
 		logger.Info("[LIFECYCLE] v3 received signal:", sig, "starting full shutdown...")
 		signal.Stop(c)
-		motor.StopBPFPoller()
+		if !nativePDOTest {
+			gpioOutputsSafeState()
+			motor.StopBPFPoller()
+		}
 
 		shutdownDone := make(chan struct{})
 		go func() {
@@ -259,16 +335,23 @@ func setupCloseHandler() {
 			// master. Calling ShutdownMasters directly leaves I/O/ECS workers
 			// alive and they can repeatedly issue SDO reads against a released
 			// master ("Bad file descriptor") while the process is exiting.
-			motor.StopSystem()
+			if nativePDOTest {
+				motor.StopPDOCyclic()
+			} else {
+				motor.StopSystem()
+			}
 			close(shutdownDone)
 		}()
 
 		select {
 		case <-shutdownDone:
-			logger.Info("Graceful hardware shutdown complete.")
+			if nativePDOTest {
+				logger.Info("[PDO-NATIVE] diagnostic shutdown returned; see final feedback and master release logs")
+			} else {
+				logger.Info("Graceful hardware shutdown complete.")
+			}
 		case <-time.After(4 * time.Second):
-			logger.Warn("Shutdown timed out! Forcing master release...")
-			motor.ForceReleaseMaster()
+			logger.Warn("Shutdown timed out; exiting without concurrent master release")
 		}
 
 		logger.Info("Exiting the application")
@@ -349,4 +432,111 @@ func startGPIOHandler() {
 		return
 	}
 	handler.Start()
+}
+
+// gpioOutputsSafeState puts the GPIO outputs in their safe state on exit:
+// FIN off, ALM showing "alarm". Set by startGPIOOutputs.
+var gpioOutputsSafeState = func() {}
+
+// startGPIOOutputs drives FIN and ALM to the CNC from Pi GPIO pins through an
+// external relay / opto module, instead of (in addition to) the drive's
+// outputs. The drive outputs keep working, so turning this off in
+// envconfig.yaml restores the old behaviour.
+func startGPIOOutputs(env settings.EnvironmentSettings) {
+	var pins []int
+	if env.GPIOFinPin >= 0 {
+		pins = append(pins, env.GPIOFinPin)
+	}
+	if env.GPIOAlmPin >= 0 {
+		pins = append(pins, env.GPIOAlmPin)
+	}
+	if env.GPIOUnclampPin >= 0 {
+		pins = append(pins, env.GPIOUnclampPin)
+	}
+	if len(pins) == 0 {
+		logger.Warn("[GPIO-OUT] enabled but no FIN/ALM/UNCLAMP pin configured")
+		return
+	}
+	// GPIO 17, 22 and 23 are the button inputs when gpio_inputs_enabled is on.
+	if env.GPIOInputsEnabled {
+		for _, p := range pins {
+			if p == 17 || p == 22 || p == 23 {
+				logger.Error("[GPIO-OUT] GPIO ", p, " is also a button input (gpio_inputs_enabled: true)")
+				statusnotifier.Alarm(fmt.Sprintf("GPIO %d used as output and as button input - fix envconfig.yaml", p))
+				return
+			}
+		}
+	}
+	// Claim every output in its OFF state: for active-LOW boards that is HIGH.
+	h, err := gpiohandler.New(gpiohandler.Config{
+		OutputPins:        pins,
+		OutputInitialHigh: env.GPIOOutputsActiveLow,
+	})
+	if err == nil {
+		for _, p := range pins {
+			if !h.HasOutput(p) {
+				err = fmt.Errorf("GPIO %d could not be claimed", p)
+			}
+		}
+	}
+	if err != nil {
+		logger.Error("[GPIO-OUT] FIN/ALM outputs not available: ", err)
+		statusnotifier.Alarm("GPIO outputs (FIN/ALM) could not be started - check gpio settings in envconfig.yaml")
+		return
+	}
+
+	level := func(on bool) bool { return on != env.GPIOOutputsActiveLow }
+	var fin func(bool)
+	if env.GPIOFinPin >= 0 {
+		pin := env.GPIOFinPin
+		fin = func(on bool) { h.SetOutput(pin, level(on)) }
+	}
+	var alm func(bool)
+	almOnWhenHealthy := env.GPIOAlmOnWhenHealthy
+	almSource := "gpio_alm_on_when_healthy"
+	if env.GPIOAlmFollowDrive {
+		// Copy the drive ALM ("set brake") exactly: same polarity.
+		if v, ok := motor.DriveAlarmOnWhenHealthy(); ok {
+			almOnWhenHealthy, almSource = v, "drive alarm-output-on-when-healthy"
+		} else {
+			logger.Warn("[GPIO-OUT] no drive ALM output configured - ALM relay uses gpio_alm_on_when_healthy")
+		}
+	}
+	if env.GPIOAlmPin >= 0 {
+		pin := env.GPIOAlmPin
+		alm = func(alarm bool) {
+			on := alarm
+			if almOnWhenHealthy {
+				on = !alarm // relay ON while healthy, drops on alarm
+			}
+			h.SetOutput(pin, level(on))
+		}
+	}
+	motor.SetExternalOutputs(fin, alm)
+	var unclamp func(bool)
+	if env.GPIOUnclampPin >= 0 {
+		pin := env.GPIOUnclampPin
+		unclamp = func(on bool) { h.SetOutput(pin, level(on)) }
+		// Starts OFF (clamped); ON only while servo on + declamp commanded.
+		motor.SetExternalUnclamp(unclamp)
+	}
+	gpioOutputsSafeState = func() {
+		motor.SetExternalUnclamp(nil)
+		motor.SetExternalOutputs(nil, nil)
+		if unclamp != nil {
+			unclamp(false) // clamp
+		}
+		if fin != nil {
+			fin(false)
+		}
+		if alm != nil {
+			alm(true)
+		}
+		// Leave the pins as inputs pulled to the relay board's OFF level, so
+		// the relays stay off after the program has exited.
+		h.ReleaseOutputsSafe(env.GPIOOutputsActiveLow)
+		logger.Info("[GPIO-OUT] UNCLAMP off, FIN off, ALM in alarm state, GPIO released in OFF state")
+	}
+	logger.Info(fmt.Sprintf("[GPIO-OUT] copying drive outputs: FIN on GPIO %d, ALM on GPIO %d, UNCLAMP on GPIO %d, active-low=%t, ALM on-when-healthy=%t (from %s)",
+		env.GPIOFinPin, env.GPIOAlmPin, env.GPIOUnclampPin, env.GPIOOutputsActiveLow, almOnWhenHealthy, almSource))
 }

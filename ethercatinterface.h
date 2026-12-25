@@ -233,6 +233,135 @@ void write_s32(uint8_t *domain_pd, unsigned int offset, int32_t value);
 void write_u32(uint8_t *domain_pd, unsigned int offset, uint32_t value);
 void write_s8 (uint8_t *domain_pd, unsigned int offset, int8_t value);
 
+/* Phase 3B.2.2B: value-only, synchronous per-domain PDO frames.
+ * Offsets come from the registered PDO map. Offset zero is valid.
+ * The presence mask, not the offset, indicates a mapped feedback object.
+ * No frame owns a pointer or retains data across calls.
+ */
+enum {
+    PDO_FB_STATUS = 1u << 0,
+    PDO_FB_POSITION = 1u << 1,
+    PDO_FB_ERROR = 1u << 2,
+    PDO_FB_DI = 1u << 3,
+    PDO_FB_MODE = 1u << 4
+};
+
+typedef struct {
+    uint32_t present;
+    unsigned int status_offset;
+    unsigned int position_offset;
+    unsigned int error_offset;
+    unsigned int di_offset;
+    unsigned int mode_offset;
+} PdoFeedbackLayout;
+
+typedef struct {
+    uint32_t valid;
+    uint16_t status;
+    int32_t position;
+    uint16_t error_code;
+    uint32_t digital_inputs;
+    int8_t mode;
+} PdoFeedbackFrame;
+
+enum {
+    PDO_WRITE_U16 = 1,
+    PDO_WRITE_S8,
+    PDO_WRITE_S32,
+    PDO_WRITE_U32,
+    PDO_MAX_WRITES = 8
+};
+
+typedef struct {
+    uint32_t kind;
+    unsigned int offset;
+    uint32_t bits;
+} PdoWriteOp;
+
+typedef struct {
+    uint32_t count;
+    PdoWriteOp ops[PDO_MAX_WRITES];
+} PdoCommandFrame;
+
+PdoFeedbackFrame pdo_read_feedback(uint8_t *pd, PdoFeedbackLayout layout,
+                                  int motion_inputs_valid);
+/* Validate the whole frame before writing. Caller owns the mapped domain
+ * and must supply registered offsets with the appropriate object widths. */
+int pdo_apply_command(uint8_t *pd, PdoCommandFrame frame);
+
+/* Phase 3B.2.2C: independent native bus worker. The original diagnostic
+ * accepts no motion commands; C.2 live transport is explicitly opt-in. All pointers
+ * belong to the activated C master and remain valid until join succeeds. */
+typedef struct PdoNativeTest PdoNativeTest;
+typedef struct {
+    ec_domain_t *domain;
+    ec_slave_config_t *slave;
+    uint8_t *pd;
+    PdoFeedbackLayout feedback;
+    unsigned int cw_offset;
+    unsigned int velocity_offset;
+    unsigned int mode_offset;
+    int8_t standby_mode;
+    unsigned int do_mask_offset;
+    unsigned int do_value_offset;
+    uint32_t do_mask;
+    uint32_t do_value;
+    uint32_t do_present; /* bit 0=mask, bit 1=value; registered offsets only */
+    unsigned int position_offset;
+    unsigned int slave_position;
+    void *velocity_request;
+} PdoNativeTestAxis;
+
+typedef struct {
+    uint64_t complete, incomplete, zero, unknown;
+    int wc_state;
+    int operational;
+    PdoFeedbackFrame feedback; /* valid=0 for incomplete exchange */
+} PdoNativeTestAxisStats;
+
+typedef struct {
+    uint64_t cycles, skipped, late, overrun;
+    uint64_t interval_min_ns, interval_max_ns, execution_max_ns;
+    uint64_t interval_sum_ns, execution_sum_ns;
+    uint32_t axis_count;
+    int ready; /* 20 good cycles; diagnostic additionally requires servo-off/fault */
+    int safe_at_stop;
+    int error;
+    PdoNativeTestAxisStats axes[MAX_SLAVES];
+    uint64_t sample_ns;
+    uint64_t applied_sequence;
+    int inhibited;
+    int inhibit_reason;
+} PdoNativeTestStats;
+
+PdoNativeTest *pdo_native_test_create(ec_master_t *master, unsigned int count);
+int pdo_native_test_set_axis(PdoNativeTest *test, unsigned int idx, PdoNativeTestAxis axis);
+int pdo_native_test_start(PdoNativeTest *test);
+int pdo_native_test_snapshot(PdoNativeTest *test, PdoNativeTestStats *out);
+int pdo_native_test_finished(PdoNativeTest *test);
+void pdo_native_test_request_stop(PdoNativeTest *test);
+int pdo_native_test_join(PdoNativeTest *test);
+void pdo_native_test_destroy(PdoNativeTest *test);
+
+/* Experimental native live transport. Only an explicitly selected live
+ * session accepts commands. The diagnostic mode still rejects them. */
+enum { PDO_NATIVE_SDO_VELOCITY=1, PDO_NATIVE_SDO_MT_SELECT=2, PDO_NATIVE_SDO_MT_TRIGGER=3 };
+typedef struct {
+    uint64_t sequence;
+    uint64_t source_cycle;
+    uint64_t source_ns;
+    uint16_t source_status[MAX_SLAVES];
+    uint32_t moving_mask;
+    PdoCommandFrame frames[MAX_SLAVES];
+} PdoNativeLiveBatch;
+
+int pdo_native_live_enable(PdoNativeTest *test);
+int pdo_native_live_submit(PdoNativeTest *test, PdoNativeLiveBatch batch);
+void pdo_native_live_inhibit(PdoNativeTest *test);
+int pdo_native_live_sdo_submit(PdoNativeTest *test, uint64_t id, unsigned int axis,
+                              unsigned int kind, uint32_t value);
+int pdo_native_live_sdo_result(PdoNativeTest *test, uint64_t id);
+
 /* ============================================================
  * Size helpers
  * ============================================================ */

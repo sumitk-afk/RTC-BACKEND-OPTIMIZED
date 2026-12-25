@@ -60,10 +60,10 @@ func TestA6_FaultResetControlword_Returns0x0080(t *testing.T) {
 
 // ─── StandbyOpMode ──────────────────────────────────────────────────────────────
 
-func TestA6_StandbyOpMode_ReturnsMode3(t *testing.T) {
+func TestA6_StandbyOpMode_ReturnsMode1(t *testing.T) {
 	a6 := A6Minas{}
-	if got := a6.StandbyOpMode(); got != 3 {
-		t.Errorf("StandbyOpMode() = %d, want 3 (Profile Velocity)", got)
+	if got := a6.StandbyOpMode(); got != 1 {
+		t.Errorf("StandbyOpMode() = %d, want 1 (Profile Position)", got)
 	}
 }
 

@@ -483,36 +483,42 @@ func TestDoECSCheckZero_ECSDisabledReturnsOne(t *testing.T) {
 // FormatErrorCode too, not just adding two parameters — deferred to its
 // own pass rather than forced through here. See MOTORDRIVER_FOLLOWUP.md.
 
-// ─── setDirection / clearTargetReached / doneDriveStatusUpdate ───────────
-//
-// All three verified byte-identical to testenv (move_to_degree.go,
-// driver_status_keeper.go).
+// ─── Movement direction planning / clearTargetReached / doneDriveStatusUpdate ───
 
-func TestSetDirection_ShortestPathDisabled_AlwaysCW(t *testing.T) {
-	// shortestPathEnabled=false → always sends "1" (CW), regardless of degree sign
-	isStatusListening.Store(false) // ensure no channel send
-	d := stubDevice("A")
-	status := driverCurrentStatus{shortestPathEnabled: false}
-
-	// Should not panic for either positive or negative degrees
-	setDirection(d, status, 90.0)
-	setDirection(d, status, -90.0)
+// The former setDirection helper was replaced by a read-only direction plan
+// and a commit after successful movement. Test the signed physical movement,
+// not the shortest-path flag (path selection happens before this helper).
+func TestPlanMovementDirection_SignedMovement(t *testing.T) {
+	for _, shortest := range []bool{false, true} {
+		status := driverCurrentStatus{shortestPathEnabled: shortest, direction: 1}
+		for _, tc := range []struct {
+			degree float64
+			want   int
+		}{{90, 1}, {-90, -1}, {0, 0}} {
+			plan := planMovementDirection(status, tc.degree)
+			if plan.direction != tc.want {
+				t.Errorf("shortest=%v degree=%v direction=%d want %d", shortest, tc.degree, plan.direction, tc.want)
+			}
+		}
+	}
 }
 
-func TestSetDirection_ShortestPathEnabled_PositiveDegree_CW(t *testing.T) {
-	isStatusListening.Store(false)
-	d := stubDevice("A")
-	status := driverCurrentStatus{shortestPathEnabled: true}
-	// positive degree → CW ("1") — must not panic
-	setDirection(d, status, 45.0)
-}
-
-func TestSetDirection_ShortestPathEnabled_NegativeDegree_CCW(t *testing.T) {
-	isStatusListening.Store(false)
-	d := stubDevice("A")
-	status := driverCurrentStatus{shortestPathEnabled: true}
-	// negative degree → CCW ("-1") — must not panic
-	setDirection(d, status, -45.0)
+func TestPlanMovementDirection_BacklashOnlyChangesOnReversal(t *testing.T) {
+	status := driverCurrentStatus{direction: 1, backlashInSetting: 0.003}
+	ccw := planMovementDirection(status, -45)
+	if !ccw.reversed || ccw.previousBacklash != 0 || ccw.nextBacklash != 0.003 || ccw.direction != -1 {
+		t.Fatalf("unexpected reversal plan: %+v", ccw)
+	}
+	status.direction = -1
+	status.backlash = 0.003
+	same := planMovementDirection(status, -45)
+	if same.reversed || same.previousBacklash != 0.003 || same.nextBacklash != 0.003 {
+		t.Fatalf("unexpected same-direction plan: %+v", same)
+	}
+	cw := planMovementDirection(status, 45)
+	if !cw.reversed || cw.previousBacklash != 0.003 || cw.nextBacklash != 0 || cw.direction != 1 {
+		t.Fatalf("unexpected CW reversal plan: %+v", cw)
+	}
 }
 
 func TestClearTargetReached_DoesNotPanic(t *testing.T) {

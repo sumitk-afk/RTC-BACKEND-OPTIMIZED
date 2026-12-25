@@ -15,6 +15,7 @@ import (
 // errEmergencyActive is returned by every motion entry point while the
 // emergency latch is set. It is cleared only by the operator Reset.
 var errEmergencyActive = errors.New("emergency active: motion blocked until Reset")
+var errResetActive = errors.New("reset in progress: motion blocked")
 
 const (
 	// The previous 500-count gate could itself exceed the complete indexing
@@ -64,10 +65,62 @@ func nonReverseDir(masterDevice *MasterDevice) error {
 // (counter-clockwise). jogFeedOverride is optional so legacy callers continue
 // to use the saved Machine Parameters value while the new frontend can supply
 // its live speedometer value for this jog only.
+func checkA6LiveLimit(dev *MasterDevice, direction int) error {
+	if dev == nil {
+		return fmt.Errorf("motion blocked: no drive")
+	}
+	if !IsPDOActive() || !dev.PdoStatusReady {
+		return fmt.Errorf("motion blocked: PDO status unavailable for %s", dev.Name)
+	}
+	// A single incomplete exchange is common on the 1ms bus. Allow a short
+	// window for a fresh sample, but never accept stale or faulted feedback.
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for !freshCompletePDO(dev) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !freshCompletePDO(dev) || !startupStatusKnown(uint16(dev.PDOStatus.Load())) {
+		return fmt.Errorf("motion blocked: fresh drive feedback unavailable for %s", dev.Name)
+	}
+	sw := uint16(dev.PDOStatus.Load())
+	if sw&0x0008 != 0 {
+		return fmt.Errorf("motion blocked: drive fault active for %s", dev.Name)
+	}
+	if sw&0x006F == 0x0007 {
+		return fmt.Errorf("motion blocked: drive quick stop active for %s", dev.Name)
+	}
+	if channels.EmergencyActive() || channels.ResetActive() {
+		return fmt.Errorf("motion blocked: emergency/reset active")
+	}
+	if !dev.Device.StopWhenHWPOTNOT {
+		return nil
+	}
+	switch dev.Driver.(type) {
+	case A6Minas, *A6Minas:
+		if !dev.PdoDIReady || !freshCompletePDO(dev) || dev.PDODI.Load() == 0 {
+			return fmt.Errorf("A6 hardware limit feedback unavailable for %s", dev.Name)
+		}
+		if dev.PDOStatus.Load()&0x0008 != 0 {
+			return fmt.Errorf("A6 drive fault active for %s", dev.Name)
+		}
+		di := dev.PDODI.Load()
+		if (direction > 0 && di&(1<<1) == 0) ||
+			(direction < 0 && di&(1<<2) == 0) {
+			return fmt.Errorf("hardware limit blocks requested direction for %s", dev.Name)
+		}
+	}
+	return nil
+}
+
 func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...float64) error {
+	if channels.ResetActive() {
+		return errResetActive
+	}
 	if channels.EmergencyActive() {
 		logger.Warn("[JOG] rejected: emergency is active — press Reset to re-enable motion")
 		return errEmergencyActive
+	}
+	if err := checkA6LiveLimit(masterDevice, direction); err != nil {
+		return err
 	}
 	driverStatus := getCurrentDriverStatus(masterDevice.Device.Name)
 	if isMotionBlockedByPotNotLimit(driverStatus, direction) {
@@ -99,6 +152,12 @@ func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...flo
 		return declampErr
 	}
 
+	if channels.ResetActive() || channels.EmergencyActive() {
+		return fmt.Errorf("jog cancelled before arming PDO")
+	}
+	if err := checkA6LiveLimit(masterDevice, direction); err != nil {
+		return err
+	}
 	notifyDriverStatus("motor_running", "true", masterDevice)
 
 	// Calculate target velocity. RPMConst still comes from Sumit's active-drive
@@ -459,6 +518,9 @@ func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
 	// the single choke point for all Profile Position moves (program lines,
 	// Zero Ref, step mode), so a move can never be started by a late-waking
 	// goroutine after the E-stop.
+	if channels.ResetActive() {
+		return errResetActive
+	}
 	if channels.EmergencyActive() {
 		logger.Warn("[PDO-PP] rejected: emergency is active — press Reset to re-enable motion")
 		return errEmergencyActive
@@ -473,6 +535,20 @@ func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
 	logger.Info("[PDO] Starting rotation in PP mode targetKind=", targetKind,
 		" goal=", goal)
 
+	delta := int64(move.value)
+	if !move.relative {
+		delta -= int64(masterDevice.PDOPos.Load())
+	}
+	direction := 0
+	if delta > 0 {
+		direction = 1
+	} else if delta < 0 {
+		direction = -1
+	}
+	if err := checkA6LiveLimit(masterDevice, direction); err != nil {
+		return err
+	}
+
 	// Do not call FastPowerOn here. Once PDO cyclic control is active, the
 	// CiA-402 cyclic task owns servo state. FastPowerOn calls pdoStopMotion(),
 	// which disables the active PDO motion modes and can introduce a transient
@@ -484,6 +560,12 @@ func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
 		return declampErr
 	}
 
+	if channels.ResetActive() || channels.EmergencyActive() {
+		return fmt.Errorf("position move cancelled before arming PDO")
+	}
+	if err := checkA6LiveLimit(masterDevice, direction); err != nil {
+		return err
+	}
 	notifyDriverStatus("motor_running", "true", masterDevice)
 
 	// Store the new target before enabling PP output. Enabling first can let

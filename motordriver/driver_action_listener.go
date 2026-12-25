@@ -4,6 +4,7 @@ package motordriver
 
 import (
 	"EtherCAT/rotaryabs"
+	dt "EtherCAT/datatypes"
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
@@ -35,7 +36,18 @@ func initDriverActionListener() {
 }
 
 func stopDriverActionListener() {
-	channels.NotifyMotorDriver("EXIT_DRIVE_LISTENER", "", "", 0)
+	// Bounded: if the action queue is full, a blocking send here stopped the
+	// whole Reset before reset_done (HMI locked until restart).
+	ch := channels.DriverActionChannel
+	if ch == nil {
+		return
+	}
+	msg := channels.DriverAction{Action: channels.EXIT_DRIVE_LISTENER}
+	select {
+	case ch <- msg:
+	case <-time.After(1 * time.Second):
+		logger.Warn("[RESET] action queue full - EXIT not queued, continuing")
+	}
 }
 
 func getDeviceForAction(msg channels.DriverAction) *MasterDevice {
@@ -71,6 +83,24 @@ func listenDriverAction() {
 // handleDriverAction runs one queued command. EXIT_DRIVE_LISTENER is handled
 // by the caller after this returns.
 func handleDriverAction(msg channels.DriverAction) {
+	if msg.HasResetStamp && msg.ResetStamp != channels.ResetStamp() {
+		logger.Warn("[RESET] discarded pre-reset action ", msg.Action)
+		return
+	}
+	if msg.ProgramRunID != 0 && !dt.ExecController.IsCurrent(msg.ProgramRunID) {
+		logger.Warn("[EXECUTOR] discarded stale program action ", msg.Action)
+		return
+	}
+	// Recovery commands and listener shutdown remain available. No queued
+	// program or manual motion may be launched while Reset owns the system.
+	if channels.ResetActive() {
+		switch msg.Action {
+		case channels.EXIT_DRIVE_LISTENER, channels.EMERGENCY, channels.STOP_JOG, channels.FAST_POWER_OFF:
+		default:
+			logger.Warn("[RESET] discarded action ", msg.Action)
+			return
+		}
+	}
 	{
 		switch msg.Action {
 		case channels.RESET:
@@ -121,6 +151,7 @@ func handleDriverAction(msg channels.DriverAction) {
 		case channels.STEP_MODE:
 			device := getDeviceForAction(msg)
 			if device == nil {
+				channels.StepModeComplete() // never leave the step button locked
 				return
 			}
 			pos, _ := strconv.ParseFloat(msg.Value, 64)
@@ -147,7 +178,22 @@ func handleDriverAction(msg channels.DriverAction) {
 				return
 			}
 			degree, _ := strconv.ParseFloat(msg.Value, 64)
-			go moveMotorToDegree(device, degree)
+			stamp := channels.ResetStamp()
+			emergencySeq := channels.EmergencySeq()
+			go func() {
+				if err := moveMotorToDegreeScoped(device, degree, stamp, emergencySeq, msg.ProgramRunID); err != nil {
+					// Ignore completions from a pre-reset goroutine.
+					if channels.ResetStamp() != stamp || channels.EmergencySeq() != emergencySeq ||
+						(msg.ProgramRunID != 0 && !dt.ExecController.IsCurrent(msg.ProgramRunID)) {
+						return
+					}
+					logger.Error("[MOVE] ", err)
+					dt.ExecController.Cancel()
+					statusnotifier.Alarm(err.Error())
+					channels.NotifyCmdComplete()
+					channels.ReleaseSingleModeWait()
+				}
+			}()
 
 		case channels.START_EXECUTION:
 			device := getDeviceForAction(msg)
@@ -178,7 +224,13 @@ func handleDriverAction(msg channels.DriverAction) {
 			if device == nil {
 				return
 			}
-			emergencyMu.Lock()
+			// Never wait behind a running (possibly stuck) emergency: that
+			// blocked this listener, so no later command ever ran.
+			if !emergencyMu.TryLock() {
+				logger.Warn("[PRIORITY] EMERGENCY already being handled")
+				statusnotifier.SocketMessage("emergency_done", "emergency already active")
+				return
+			}
 			runEmergency(device)
 			emergencyMu.Unlock()
 
@@ -451,16 +503,40 @@ func EmergencyNow(driveName string) {
 	channels.TriggerEmergency() // cyclic task: Quick Stop from the next 1 ms cycle
 	abortSequences("EMERGENCY")
 	go func() {
-		emergencyMu.Lock()
+		// The HMI keeps Reset disabled until emergency_done arrives, so
+		// every press must end with it - even if a step hangs.
+		if !emergencyMu.TryLock() {
+			// Emergency is already latched above; the earlier one is still
+			// stopping. Answer this press instead of waiting behind it.
+			logger.Warn("[PRIORITY] EMERGENCY already being handled")
+			statusnotifier.SocketMessage("emergency_done", "emergency already active")
+			return
+		}
 		defer emergencyMu.Unlock()
+		finished := make(chan struct{})
+		defer close(finished)
+		go func() {
+			select {
+			case <-finished:
+			case <-time.After(emergencyReplyTimeout):
+				logger.Error("[PRIORITY] EMERGENCY handling not finished after ", emergencyReplyTimeout, " - releasing HMI")
+				statusnotifier.SocketMessage("emergency_done", "emergency completed")
+			}
+		}()
 		device := getDeviceForAction(channels.DriverAction{DriveName: driveName})
 		if device == nil {
 			logger.Error("[PRIORITY] EMERGENCY: no device available")
+			statusnotifier.SocketMessage("emergency_done", "emergency completed")
+			statusnotifier.Alarm("Software Emergency pressed")
 			return
 		}
 		runEmergency(device)
 	}()
 }
+
+// Normal emergency: well under 1 s. Before PDO runs, SDO retries can take
+// several seconds, so 30 s only fires on a real hang.
+const emergencyReplyTimeout = 30 * time.Second
 
 // runEmergency is the emergency handling shared by EmergencyNow and the
 // (legacy) queued EMERGENCY action.

@@ -1,5 +1,7 @@
 package channels
 
+import "time"
+
 // SocketMessage struct pass to client
 type SocketMessage struct {
 	Data      string `json:"data"`
@@ -77,11 +79,19 @@ func NotifyUIProgramCompleted() {
 	}
 }
 
+// StepModeComplete unlocks the HMI step-jog button, which stays locked
+// until this reply arrives - so it must not be dropped when the UI queue is
+// momentarily full.
 func StepModeComplete() {
 	message := SocketMessage{Event: "step_mode_completed"}
 	select {
 	case BroadCastUIChannel <- message:
+		return
 	default:
+	}
+	select {
+	case BroadCastUIChannel <- message:
+	case <-time.After(2 * time.Second):
 	}
 }
 

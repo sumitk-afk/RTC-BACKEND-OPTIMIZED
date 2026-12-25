@@ -29,9 +29,13 @@ func (r CommandHandler) Handle(cmd dt.Command, execContext *dt.ExecutionContext)
 		results = append(results, result)
 		channels.OpenWaitChannel()
 		driverAction := channels.DriverAction{Action: "SHORTEST_PATH_ENABLED", Value: "true"}
-		channels.DriverActionChannel <- driverAction
+		if !execContext.SubmitProgramAction(driverAction) {
+			return results
+		}
 		//wait for the signal back from driver that enabled shortest path set successfully
-		channels.WaitTillCmdComplete()
+		if !execContext.WaitForProgramAction() {
+			return results
+		}
 	}
 	execContext.MoveNextLine()
 	return results

@@ -3,6 +3,8 @@
 package clientcommunication
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,7 +206,7 @@ func TestSendAlarm_RealAlarm_TriggersStopProgExec(t *testing.T) {
 		if msg.InputType != "stop_prog_exec" {
 			t.Errorf("InputType = %q, want stop_prog_exec", msg.InputType)
 		}
-	default:
+	case <-time.After(time.Second): // sent in the background so UI messages are not held up
 		t.Error("sendAlarm(real alarm) should write stop_prog_exec to CommandExecInputChannel")
 	}
 }
@@ -297,4 +299,30 @@ func TestSocketEventsCreator_RegistersHandlersWithoutPanic(t *testing.T) {
 	}()
 	server := gosocketio.NewServer(transport.GetDefaultWebsocketTransport())
 	socketEventsCreator(server)
+}
+
+// Screens connecting/disconnecting while messages are sent must not corrupt
+// the list or skip a screen (run with -race).
+func TestConnectedClients_ConcurrentAddRemoveAndSend(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		wg.Add(2)
+		id := fmt.Sprintf("c%d", i)
+		go func() {
+			defer wg.Done()
+			clientsMu.Lock()
+			connectedClients.Clients = append(connectedClients.Clients, Client{ID: id})
+			clientsMu.Unlock()
+			removeClient(id)
+		}()
+		go func() {
+			defer wg.Done()
+			for range snapshotClients() {
+			}
+		}()
+	}
+	wg.Wait()
+	if n := len(snapshotClients()); n != 0 {
+		t.Fatalf("%d clients left after all were removed", n)
+	}
 }

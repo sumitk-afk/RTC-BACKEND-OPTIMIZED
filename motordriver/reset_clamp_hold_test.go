@@ -1,6 +1,7 @@
 package motordriver
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -260,5 +261,241 @@ func TestZeroRef_FailureReleasesHMIAndFlag(t *testing.T) {
 	}
 	if zeroReferenceActive.Load() {
 		t.Fatal("flag still set after failure")
+	}
+}
+
+// ── Reset must always release the HMI (reset_done), even if a step hangs ──
+
+func TestResetWatchdog_StuckResetReleasesHMI(t *testing.T) {
+	fire := make(chan time.Time, 1)
+	orig := resetWatchdogNow
+	resetWatchdogNow = func(uint64) <-chan time.Time { return fire }
+	origUI := channels.BroadCastUIChannel
+	ui := make(chan channels.SocketMessage, 10) // the HMI
+	channels.BroadCastUIChannel = ui
+	defer func() {
+		resetWatchdogNow = orig
+		channels.BroadCastUIChannel = origUI
+		systemResetInProgress.Store(false)
+		resetStuck.Store(false)
+	}()
+
+	id := resetRunID.Add(1)
+	systemResetInProgress.Store(true)
+	setResetStage("stop and reset program executor")
+	done := make(chan struct{})
+	go func() { resetWatchdog(id); close(done) }()
+	fire <- time.Now() // 20 s passed, reset still running
+	<-done
+	if !resetStuck.Load() {
+		t.Fatal("watchdog did not flag the stuck reset")
+	}
+	if !uiGot(ui, "reset_done") {
+		t.Fatal("watchdog did not send reset_done")
+	}
+	// A further Reset press while stuck must return at once (it answers
+	// reset_done instead of being silently dropped).
+	finished := make(chan struct{})
+	go func() { performSysReset(false); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("Reset press while stuck did not return")
+	}
+	if !uiGot(ui, "reset_done") {
+		t.Fatal("Reset press while stuck got no reset_done")
+	}
+}
+
+func uiGot(ui chan channels.SocketMessage, event string) bool {
+	for {
+		select {
+		case m := <-ui:
+			if m.Event == event {
+				return true
+			}
+		default:
+			return false
+		}
+	}
+}
+
+func TestResetWatchdog_FinishedResetIsIgnored(t *testing.T) {
+	fire := make(chan time.Time, 1)
+	orig := resetWatchdogNow
+	resetWatchdogNow = func(uint64) <-chan time.Time { return fire }
+	defer func() { resetWatchdogNow = orig; resetStuck.Store(false) }()
+
+	id := resetRunID.Add(1)
+	systemResetInProgress.Store(false) // finished in time
+	resetRunID.Add(1)
+	fire <- time.Now()
+	resetWatchdog(id)
+	if resetStuck.Load() {
+		t.Fatal("watchdog fired for a reset that had finished")
+	}
+}
+
+// notifyDriverStatusWithWait (workoffset, FIN, move-to-degree) must not wait
+// forever when Reset replaced the status listener in the meantime.
+func TestNotifyDriverStatusWithWait_ListenerGoneDoesNotHang(t *testing.T) {
+	origCh := channels.BroadCastDriveStatusChannel
+	origReply := driveStatusUpdated
+	channels.BroadCastDriveStatusChannel = make(chan channels.DriverStatus, 10) // nobody reads
+	driveStatusUpdated = make(chan bool)                                        // nobody replies
+	isStatusListening.Store(true)
+	defer func() {
+		channels.BroadCastDriveStatusChannel = origCh
+		driveStatusUpdated = origReply
+		isStatusListening.Store(false)
+	}()
+	dev := &MasterDevice{}
+	dev.Name = "WTEST"
+	done := make(chan struct{})
+	go func() { notifyDriverStatusWithWait("fin_signal", "1", dev); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(statusReplyTimeout + 2*time.Second):
+		t.Fatal("notifyDriverStatusWithWait hung")
+	}
+	if waitForDriveStatusUpdate.Load() {
+		t.Fatal("wait flag left set")
+	}
+}
+
+// ── External (Pi GPIO) FIN / ALM outputs ──
+
+func TestExternalOutputs_DisabledDoesNothing(t *testing.T) {
+	SetExternalOutputs(nil, nil)
+	if setExternalFin(true) {
+		t.Fatal("FIN reported as external while disabled")
+	}
+	dev := &MasterDevice{}
+	dev.Name = "XA"
+	if got := updateAlarmOutput(dev, true); got != true {
+		t.Fatal("disabled: ALM lamp must stay the drive fault lamp (old behaviour)")
+	}
+}
+
+func TestExternalAlarm_AnyDriveAlarmAndOnlyOnChange(t *testing.T) {
+	var calls []bool
+	SetExternalOutputs(nil, func(alarm bool) { calls = append(calls, alarm) })
+	defer SetExternalOutputs(nil, nil)
+
+	noteExternalAlarm("A", false) // first value always written
+	noteExternalAlarm("A", false) // unchanged: no write
+	noteExternalAlarm("B", true)  // B in alarm -> output alarm
+	noteExternalAlarm("A", false) // still alarm because of B: no write
+	noteExternalAlarm("B", false) // all healthy -> output healthy
+	want := []bool{false, true, false}
+	if len(calls) != len(want) {
+		t.Fatalf("writes %v, want %v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("writes %v, want %v", calls, want)
+		}
+	}
+}
+
+func TestExternalAlarm_WorksWithoutDriveAlarmMask(t *testing.T) {
+	var last *bool
+	SetExternalOutputs(nil, func(alarm bool) { v := alarm; last = &v })
+	defer SetExternalOutputs(nil, nil)
+	dev := &MasterDevice{}
+	dev.Name = "XB"
+	dev.PDOStatus.Store(0x0008) // drive fault bit
+	if !updateAlarmOutput(dev, false) {
+		t.Fatal("ALM lamp must show the alarm")
+	}
+	if last == nil || !*last {
+		t.Fatal("external ALM not driven to alarm")
+	}
+}
+
+func TestExternalFin_OnThenOffAroundPulse(t *testing.T) {
+	var seq []bool
+	SetExternalOutputs(func(on bool) { seq = append(seq, on) }, nil)
+	defer SetExternalOutputs(nil, nil)
+	if !setExternalFin(true) {
+		t.Fatal("FIN hook not installed")
+	}
+	setExternalFin(false)
+	if len(seq) != 2 || !seq[0] || seq[1] {
+		t.Fatalf("FIN sequence %v, want [true false]", seq)
+	}
+}
+
+// ── External (Pi GPIO) UNCLAMP: ON only when every condition holds ──
+
+func unclampTestDev() *MasterDevice {
+	d := &MasterDevice{}
+	d.Name = "UC"
+	d.pdoInputsValid.Store(true)
+	d.PDOStatus.Store(0x0637) // operation enabled, no fault
+	d.desiredDigOutVal.Store(0)
+	return d
+}
+
+func TestUnclampWanted_AllConditions(t *testing.T) {
+	pdoActive.Store(true)
+	channels.ClearEmergency()
+	defer pdoActive.Store(false)
+
+	d := unclampTestDev()
+	if ok, why := unclampWanted([]*MasterDevice{d}); !ok {
+		t.Fatalf("servo on + declamp commanded must unclamp (%s)", why)
+	}
+
+	cases := []struct {
+		name string
+		set  func(*MasterDevice)
+	}{
+		{"clamp commanded", func(d *MasterDevice) { d.desiredDigOutVal.Store(breakBit) }},
+		{"servo off (switched on)", func(d *MasterDevice) { d.PDOStatus.Store(0x0633) }},
+		{"servo off (ready)", func(d *MasterDevice) { d.PDOStatus.Store(0x0631) }},
+		{"drive fault", func(d *MasterDevice) { d.PDOStatus.Store(0x0638) }},
+		{"drive data not current", func(d *MasterDevice) { d.pdoInputsValid.Store(false) }},
+	}
+	for _, c := range cases {
+		d := unclampTestDev()
+		c.set(d)
+		if ok, _ := unclampWanted([]*MasterDevice{d}); ok {
+			t.Errorf("%s: must clamp", c.name)
+		}
+	}
+
+	channels.TriggerEmergency()
+	if ok, _ := unclampWanted([]*MasterDevice{unclampTestDev()}); ok {
+		t.Error("emergency latched: must clamp")
+	}
+	channels.ClearEmergency()
+
+	pdoActive.Store(false)
+	if ok, _ := unclampWanted([]*MasterDevice{unclampTestDev()}); ok {
+		t.Error("EtherCAT not running: must clamp")
+	}
+	pdoActive.Store(true)
+	if ok, _ := unclampWanted(nil); ok {
+		t.Error("no drive: must clamp")
+	}
+}
+
+func TestExternalUnclamp_LoopStartsClampedAndStops(t *testing.T) {
+	pdoActive.Store(false) // no drive data: must start (and stay) clamped
+	var mu sync.Mutex
+	var seq []bool
+	SetExternalUnclamp(func(on bool) { mu.Lock(); seq = append(seq, on); mu.Unlock() })
+	time.Sleep(30 * time.Millisecond)
+	SetExternalUnclamp(nil)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seq) == 0 || seq[0] {
+		t.Fatalf("UNCLAMP must start OFF (clamped), got %v", seq)
+	}
+	for _, v := range seq {
+		if v {
+			t.Fatalf("UNCLAMP switched on without drive data: %v", seq)
+		}
 	}
 }

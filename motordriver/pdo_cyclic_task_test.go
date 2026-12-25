@@ -42,6 +42,8 @@ package motordriver
 //     skip-when-not-faulted behavior and the two early-return guards.
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -924,5 +926,431 @@ func TestPDOSetDigitalOutputOnDevice_Ready_StoresMaskAndValue(t *testing.T) {
 	}
 	if got := dev.desiredDigOutVal.Load(); got != 0x00001234 {
 		t.Errorf("desiredDigOutVal = 0x%08X, want 0x00001234", got)
+	}
+}
+
+// Phase 3B.1 timer tests (no drive access).
+func TestNextPDOCycleDeadline(t *testing.T) {
+	base := time.Now()
+	cases := []struct {
+		name string
+		last, now, want time.Duration
+	}{
+		{"normal slot", 20*time.Microsecond, 60*time.Microsecond, time.Millisecond},
+		{"late start skips short gap", 900*time.Microsecond, 940*time.Microsecond, 2*time.Millisecond},
+		{"expired slot skips", 10*time.Microsecond, time.Millisecond, 2*time.Millisecond},
+		{"several missed slots", 20*time.Microsecond, 3400*time.Microsecond, 4*time.Millisecond},
+		{"minimum gap exactly", 250*time.Microsecond, 300*time.Microsecond, time.Millisecond},
+		{"minimum gap exceeded", 251*time.Microsecond, 300*time.Microsecond, 2*time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nextPDOCycleDeadline(base, base.Add(tc.last), base.Add(tc.now))
+			if !got.Equal(base.Add(tc.want)) {
+				t.Fatalf("deadline=%v, want %v", got.Sub(base), tc.want)
+			}
+		})
+	}
+}
+
+func TestPDOCycleTimerLegacyDefault(t *testing.T) {
+	t.Setenv("JAMUN_PDO_TIMER", "")
+	timer := newPDOCycleTimer(func(string) {}, func(s string) { t.Fatal(s) })
+	defer timer.close()
+	if timer.legacy == nil {
+		t.Fatal("default must retain the original ticker")
+	}
+}
+
+func TestPDONativeTimerAlreadyStopped(t *testing.T) {
+	// No native clock calls should be made when stop is already closed.
+	timer := &pdoCycleTimer{}
+	stop := make(chan struct{})
+	close(stop)
+	tick, running := timer.wait(stop)
+	if running || !tick.IsZero() {
+		t.Fatal("native scheduler must not begin a cycle when stopped")
+	}
+}
+
+func TestPDOCycleTimerBadModeFallback(t *testing.T) {
+	t.Setenv("JAMUN_PDO_TIMER", "invalid")
+	warnings := 0
+	timer := newPDOCycleTimer(func(string) {}, func(string) { warnings++ })
+	defer timer.close()
+	if timer.legacy == nil || warnings != 1 {
+		t.Fatalf("want legacy fallback and one warning, got warnings=%d", warnings)
+	}
+}
+
+
+// Phase 3B.2.2A: lifecycle and native access tests use only Go channels
+// and fake release callbacks. Never request/deactivate a real IgH master.
+func TestPDOOwnershipReleaseOnlyAfterWorkerExit(t *testing.T) {
+	var gate masterAccessGate
+	run := &pdoRun{devices: []*MasterDevice{stubDevice("A"), stubDevice("B")},
+		stop: make(chan struct{}), done: make(chan struct{})}
+	released := make(chan struct{}, 1)
+	run.release = func() {
+		select {
+		case <-run.done:
+		default:
+			t.Error("release before worker exit")
+		}
+		if gate.enter() {
+			gate.leave()
+			t.Error("native admission reopened during release")
+		}
+		released <- struct{}{}
+	}
+	state := pdoLifecycleState{run: run}
+	complete := make(chan error, 1)
+	go func() { complete <- state.stop(&gate, time.Second) }()
+	select {
+	case <-run.stop:
+	case <-time.After(time.Second):
+		t.Fatal("stop was not signaled")
+	}
+	select {
+	case <-released:
+		t.Fatal("release before done")
+	default:
+	}
+	close(run.done)
+	if err := <-complete; err != nil {
+		t.Fatal(err)
+	}
+	if !state.retired || state.run != nil || len(released) != 1 {
+		t.Fatal("session not retired or not released exactly once")
+	}
+	// A second stop must neither close the original channel again nor release.
+	if err := state.stop(&gate, time.Second); err != nil || len(released) != 1 {
+		t.Fatal("duplicate stop released master again")
+	}
+}
+
+func TestPDOOwnershipTimeoutNeverReleases(t *testing.T) {
+	var gate masterAccessGate
+	releases := 0
+	run := &pdoRun{stop: make(chan struct{}), done: make(chan struct{}),
+		release: func() { releases++ }}
+	state := pdoLifecycleState{run: run}
+	if err := state.stop(&gate, time.Millisecond); err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+	if !state.retired || state.run != nil || releases != 0 {
+		t.Fatal("timed-out session was not retired without release")
+	}
+	if gate.enter() {
+		gate.leave()
+		t.Fatal("native access allowed after timeout")
+	}
+	close(run.done)
+	// Late completion is not permission to release from a second caller.
+	if err := state.stop(&gate, time.Second); err != nil || releases != 0 {
+		t.Fatal("retired session released after timeout")
+	}
+}
+
+func TestPDOOwnershipNativeAccessInFlightPreventsRelease(t *testing.T) {
+	var gate masterAccessGate
+	if !gate.enter() {
+		t.Fatal("initial native access rejected")
+	}
+	releases := 0
+	run := &pdoRun{stop: make(chan struct{}), done: make(chan struct{}),
+		release: func() { releases++ }}
+	close(run.done)
+	state := pdoLifecycleState{run: run}
+	if err := state.stop(&gate, time.Second); err == nil || !strings.Contains(err.Error(), "in flight") {
+		t.Fatalf("expected in-flight error, got %v", err)
+	}
+	if releases != 0 || !state.retired {
+		t.Fatal("native user did not prevent release")
+	}
+	gate.leave()
+	if !gate.idle() {
+		t.Fatal("native access did not drain")
+	}
+	if gate.enter() {
+		gate.leave()
+		t.Fatal("native access allowed after seal")
+	}
+	if err := state.stop(&gate, time.Second); err != nil || releases != 0 {
+		t.Fatal("second stop released a retired session")
+	}
+}
+
+func TestPDOOwnershipNativeAccessGateConcurrent(t *testing.T) {
+	var gate masterAccessGate
+	const workers = 8
+	entered := make(chan struct{}, workers)
+	finish := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !gate.enter() {
+				t.Error("native access rejected before seal")
+				entered <- struct{}{}
+				return
+			}
+			entered <- struct{}{}
+			<-finish
+			gate.leave()
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		<-entered
+	}
+	gate.seal()
+	if gate.idle() {
+		t.Error("gate reported idle with active users")
+	}
+	if gate.enter() {
+		gate.leave()
+		t.Error("new native access accepted after seal")
+	}
+	close(finish)
+	wg.Wait()
+	if !gate.idle() {
+		t.Fatal("gate did not drain")
+	}
+	if gate.enter() {
+		gate.leave()
+		t.Fatal("gate reopened after drain")
+	}
+}
+
+func TestPDOOwnershipRetiredStartRejected(t *testing.T) {
+	// A retired global state is installed only while holding the lifecycle
+	// mutex; no real hardware calls are reached in this test.
+	pdoCyclicMu.Lock()
+	defer pdoCyclicMu.Unlock()
+	previous := pdoLifecycle
+	defer func() { pdoLifecycle = previous }()
+	pdoLifecycle = pdoLifecycleState{retired: true}
+	if err := startPDOCyclicLocked(nil); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("expected retired-session error, got %v", err)
+	}
+}
+
+func TestPDOOwnershipNilDeviceRejected(t *testing.T) {
+	if err := StartPDOCyclic([]*MasterDevice{nil}); err == nil {
+		t.Fatal("nil device was accepted")
+	}
+	if err := StartPDOCyclic([]*MasterDevice{stubDevice("A")}); err == nil {
+		t.Fatal("nil master was accepted")
+	}
+}
+
+func TestPDOOwnershipNativeAccessDrainsBeforeWorkerExit(t *testing.T) {
+	var gate masterAccessGate
+	if !gate.enter() {
+		t.Fatal("initial native access rejected")
+	}
+	releases := 0
+	run := &pdoRun{stop: make(chan struct{}), done: make(chan struct{}),
+		release: func() { releases++ }}
+	state := pdoLifecycleState{run: run}
+	complete := make(chan error, 1)
+	go func() { complete <- state.stop(&gate, time.Second) }()
+	select {
+	case <-run.stop:
+	case <-time.After(time.Second):
+		t.Fatal("stop was not signaled")
+	}
+	gate.leave()
+	close(run.done)
+	if err := <-complete; err != nil || releases != 1 {
+		t.Fatalf("expected clean release after drain, got err=%v releases=%d", err, releases)
+	}
+}
+
+func TestPDOOwnershipDuplicateInitRejected(t *testing.T) {
+	pdoCyclicMu.Lock()
+	previous := pdoLifecycle
+	pdoLifecycle = pdoLifecycleState{initAttempted: true}
+	pdoCyclicMu.Unlock()
+	defer func() {
+		pdoCyclicMu.Lock()
+		pdoLifecycle = previous
+		pdoCyclicMu.Unlock()
+	}()
+	if err := InitMaster(); err == nil || !strings.Contains(err.Error(), "already attempted") {
+		t.Fatalf("expected duplicate initialization rejection, got %v", err)
+	}
+}
+
+// Phase 3B.2.2B: verify mode selection and the value-only frame builder
+// without activating a real master or accessing a hardware domain.
+func TestPDOIOSelection(t *testing.T) {
+	for _, mode := range []string{"", "direct", "unknown", "native", "BATCHED"} {
+		if pdoBatchedIO(mode) {
+			t.Fatalf("mode %q must fall back to direct", mode)
+		}
+	}
+	if !pdoBatchedIO("batched") {
+		t.Fatal("explicit batched mode not selected")
+	}
+}
+
+func TestPDOFrameLayoutPartialMapping(t *testing.T) {
+	a := &MasterDevice{
+		PdoReady: true, PdoStatusReady: true, PdoDIReady: true,
+		OffPos: 3, OffStatus: 0, OffDigitalInputs: 17,
+		OffErrorCode: 99, OffOpModeDisplay: 99,
+	}
+	b := &MasterDevice{
+		PdoReady: true, PdoStatusReady: true, PdoErrorReady: true,
+		PdoOpModeDisplayReady: true, OffPos: 20, OffStatus: 4,
+		OffErrorCode: 0, OffOpModeDisplay: 24,
+	}
+	la, lb := pdoFeedbackLayout(a), pdoFeedbackLayout(b)
+	if uint32(la.present) != pdoFBStatus|pdoFBPosition|pdoFBDI ||
+		la.status_offset != 0 || la.position_offset != 3 || la.di_offset != 17 {
+		t.Fatalf("axis A layout incorrect: %+v", la)
+	}
+	if uint32(lb.present) != pdoFBStatus|pdoFBPosition|pdoFBError|pdoFBMode ||
+		lb.position_offset != 20 || lb.error_offset != 0 || lb.mode_offset != 24 {
+		t.Fatalf("axis B layout incorrect: %+v", lb)
+	}
+}
+
+func TestPDOFrameOrderedWritesAndAxisIsolation(t *testing.T) {
+	a := pdoOutputWriter{batched: true}
+	b := pdoOutputWriter{batched: true}
+	// PP: mode, position, velocity, latch, then optional outputs.
+	a.writeS8(2, 1)
+	a.writeS32(3, -12345)
+	a.writeS32(7, 0)
+	a.writeU16(0, 0x005f)
+	a.writeU32(15, 0xffffffff)
+	a.writeU32(11, 0x80000000)
+	// A separate axis only requests quick stop. No target overwrite.
+	b.writeU16(0, 0x0002)
+	if a.frame.count != 6 || b.frame.count != 1 {
+		t.Fatalf("unexpected frame lengths: A=%d B=%d", a.frame.count, b.frame.count)
+	}
+	type expectedOp struct {
+		kind, offset, bits uint32
+	}
+	want := []expectedOp{
+		{pdoWriteS8, 2, 1},
+		{pdoWriteS32, 3, 0xffffcfc7},
+		{pdoWriteS32, 7, 0},
+		{pdoWriteU16, 0, 0x005f},
+		{pdoWriteU32, 15, 0xffffffff},
+		{pdoWriteU32, 11, 0x80000000},
+	}
+	for i, expected := range want {
+		op := a.frame.ops[i]
+		if (expectedOp{uint32(op.kind), uint32(op.offset), uint32(op.bits)}) != expected {
+			t.Fatalf("write %d: got %+v want %+v", i, op, expected)
+		}
+	}
+	if b.frame.ops[0].bits != 2 || uint32(b.frame.ops[0].kind) != pdoWriteU16 {
+		t.Fatalf("axis B quick stop corrupted: %+v", b.frame.ops[0])
+	}
+}
+
+func TestPDOFrameSignedValues(t *testing.T) {
+	w := pdoOutputWriter{batched: true}
+	w.writeS8(0, -128)
+	w.writeS32(1, -2147483648)
+	w.writeS32(5, 2147483647)
+	if w.frame.ops[0].bits != 0x80 || w.frame.ops[1].bits != 0x80000000 ||
+		w.frame.ops[2].bits != 0x7fffffff {
+		t.Fatalf("signed representation lost: %+v", w.frame)
+	}
+	// A fresh tick must not retransmit prior writes.
+	next := pdoOutputWriter{batched: true}
+	next.flush() // Empty frame: no native call, even with nil domain.
+	if next.frame.count != 0 {
+		t.Fatal("fresh frame contains stale operations")
+	}
+}
+
+// Native-test failure notifications do not prove the C pthread was joined.
+// Only the done channel can authorize release of master/domain memory.
+func TestPDONativeTestFailedJoinNeverReleases(t *testing.T) {
+	var gate masterAccessGate
+	released := false
+	run := &pdoRun{
+		stop: make(chan struct{}), done: make(chan struct{}),
+		nativeReady: make(chan struct{}), nativeFailed: make(chan error, 1),
+		release: func() { released = true },
+	}
+	run.nativeFailed <- fmt.Errorf("mock pthread_join failure")
+	state := pdoLifecycleState{run: run}
+	if err := state.stop(&gate, 5*time.Millisecond); err == nil {
+		t.Fatal("failure notification was incorrectly treated as a completed join")
+	}
+	if released || !state.retired || state.run != nil {
+		t.Fatal("native master released while pthread join was unconfirmed")
+	}
+}
+
+func TestPDONativeLiveFrameOverflowDoesNotTouchDomain(t *testing.T) {
+	w := pdoOutputWriter{batched: true, frameOnly: true}
+	for i := 0; i < len(w.frame.ops)+1; i++ {
+		w.writeU16(0, 6)
+	}
+	if !w.overflow || int(w.frame.count) != len(w.frame.ops) {
+		t.Fatal("frame-only overflow must fail closed without native I/O")
+	}
+}
+
+func TestPDONativeLiveInhibitionInvalidatesFeedback(t *testing.T) {
+	oldActive := nativeLiveActive.Swap(true)
+	oldInhibited := nativeLiveInhibited.Swap(true)
+	defer nativeLiveActive.Store(oldActive)
+	defer nativeLiveInhibited.Store(oldInhibited)
+	d := &MasterDevice{}
+	d.pdoWKCSeenComplete.Store(true)
+	d.pdoWKCLastState.Store(wcComplete)
+	d.pdoLastCompleteNanos.Store(time.Now().UnixNano())
+	if healthy, _ := PDOHealthy(); healthy {
+		t.Fatal("inhibited transport reported healthy")
+	}
+	if freshCompletePDO(d) || inputSampleUsable(d, 1) {
+		t.Fatal("inhibited transport exposed valid feedback")
+	}
+	if PDOFaultReset([]*MasterDevice{d}) {
+		t.Fatal("fault reset must not clear a transport inhibit")
+	}
+}
+
+func TestPDONativeLiveFeedbackUsesOriginalSampleTime(t *testing.T) {
+	oldActive := nativeLiveActive.Swap(true)
+	oldInhibited := nativeLiveInhibited.Swap(false)
+	defer nativeLiveActive.Store(oldActive)
+	defer nativeLiveInhibited.Store(oldInhibited)
+	d := &MasterDevice{}
+	d.nativePDOOperational.Store(true)
+	now := time.Now().UnixNano()
+	stale := now - int64(2*nativeLiveFeedbackMaxAge)
+	d.notePDOWorkingCounterAt(wcComplete, now, stale)
+	if got := d.pdoLastCompleteNanos.Load(); got != stale {
+		t.Fatalf("sample timestamp changed: got %d, want %d", got, stale)
+	}
+	if freshCompletePDO(d) {
+		t.Fatal("old native sample incorrectly became fresh at observation")
+	}
+	// Current feedback is accepted; independently invalidated inputs and
+	// loss of OP must both close the native feedback gate.
+	d.notePDOWorkingCounter(wcComplete)
+	if !freshCompletePDO(d) {
+		t.Fatal("current complete OP feedback was rejected")
+	}
+	d.pdoInputsValid.Store(false)
+	if freshCompletePDO(d) || inputSampleUsable(d, 1) {
+		t.Fatal("invalid native inputs were accepted")
+	}
+	d.notePDOWorkingCounter(wcComplete)
+	d.nativePDOOperational.Store(false)
+	if freshCompletePDO(d) || inputSampleUsable(d, 1) {
+		t.Fatal("non-OP native feedback was accepted")
 	}
 }

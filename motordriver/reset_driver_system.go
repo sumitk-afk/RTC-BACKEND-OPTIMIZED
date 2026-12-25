@@ -2,6 +2,7 @@ package motordriver
 
 import (
 	"fmt"
+	dt "EtherCAT/datatypes"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +47,44 @@ RESET SEQUENCE — order is critical for IgH EtherCAT correctness:
 
 var systemResetInProgress atomic.Bool
 
+// Reset watchdog. Every Reset press must end with reset_done: the HMI keeps
+// all buttons (Reset included) disabled until it arrives. If one step of the
+// reset never returns, the watchdog still releases the HMI, raises an alarm
+// and logs the exact step it is stuck in.
+// Normal reset: under 1 s. Worst case with every step waiting its full
+// limit: about 30 s. 45 s therefore only fires on a real hang.
+const resetWatchdogTimeout = 45 * time.Second
+
+var (
+	resetStage atomic.Value // string: step currently running
+	resetRunID atomic.Uint64
+	resetStuck atomic.Bool
+)
+
+func setResetStage(stage string) {
+	resetStage.Store(stage)
+	logger.Debug("[RESET] stage: ", stage)
+}
+
+func currentResetStage() string {
+	s, _ := resetStage.Load().(string)
+	return s
+}
+
+var resetWatchdogNow = func(id uint64) <-chan time.Time { return time.After(resetWatchdogTimeout) }
+
+func resetWatchdog(id uint64) {
+	<-resetWatchdogNow(id)
+	if !systemResetInProgress.Load() || resetRunID.Load() != id {
+		return // finished normally
+	}
+	stage := currentResetStage()
+	resetStuck.Store(true)
+	logger.Error("[RESET] not finished after ", resetWatchdogTimeout, " - stuck at step: ", stage)
+	statusnotifier.SocketMessage("reset_done", "reset failed")
+	statusnotifier.Alarm("Reset did not finish (stuck at: " + stage + ") - restart the application")
+}
+
 type resetHardwareLimitState struct {
 	pot       bool
 	not       bool
@@ -59,25 +98,49 @@ func listenSystemReset() {
 }
 
 func performSysReset(checkMotorRunning bool) {
+	if channels.ResetDriverSystem == nil {
+		statusnotifier.SocketMessage("reset_done", "reset failed")
+		statusnotifier.Alarm("Reset worker not initialized")
+		return
+	}
 	if checkMotorRunning {
 		for _, dev := range masterDevices {
 			stat := getCurrentDriverStatus(dev.Name)
 			if stat.isMotorRunning {
 				logger.Info("Unable to do system reset, motor", dev.Name, "is running")
 				statusnotifier.Alarm("Unable to do system reset, motor " + dev.Name + " is running")
-				statusnotifier.SocketMessage("reset_done", "reset completed")
+				statusnotifier.SocketMessage("reset_done", "reset failed")
 				return
 			}
 		}
 	}
-	if systemResetInProgress.Load() {
+	if systemResetInProgress.Load() || channels.ResetActive() {
+		if resetStuck.Load() {
+			// The running reset is stuck: answer this press so the HMI is not
+			// locked again, and say why.
+			logger.Error("[RESET] previous reset still stuck at step: ", currentResetStage())
+			statusnotifier.SocketMessage("reset_done", "reset failed")
+			statusnotifier.Alarm("Reset did not finish (stuck at: " + currentResetStage() + ") - restart the application")
+			return
+		}
+		// The running reset sends reset_done for this press too.
 		logger.Info("System reset already in progress, dropping duplicate request")
 		return
 	}
+	if !channels.BeginReset() {
+		return
+	}
+	// Invalidate the old run BEFORE releasing any wait or rebuilding channels.
+	dt.ExecController.Abort()
+	abortSequences("RESET")
+	stopECSCheck()
+	ZeroJogSpeedNow("RESET")
 	select {
 	case channels.ResetDriverSystem <- true:
 	default:
-		logger.Info("System reset already queued, dropping duplicate request")
+		// A legacy direct request may already be queued; the worker owns
+		// this gate and will release it when that request is finished.
+		logger.Warn("System reset already queued")
 	}
 }
 
@@ -94,9 +157,26 @@ func resetSystemWorker() {
 			return
 		}
 
+		// Also protect legacy callers which send directly to ResetDriverSystem.
+		channels.BeginReset()
+		dt.ExecController.Abort()
+		id := resetRunID.Add(1)
+		resetStuck.Store(false)
 		systemResetInProgress.Store(true)
+		go resetWatchdog(id)
 		stopRequested := runSystemReset()
 		systemResetInProgress.Store(false)
+		if !resetStuck.Load() {
+			channels.EndReset()
+		}
+		// Reset discards queued commands, including a step-jog that never ran;
+		// unlock the HMI step button too (harmless if it was not locked).
+		channels.StepModeComplete()
+		resetRunID.Add(1) // retire this run's watchdog
+		if resetStuck.Load() {
+			logger.Warn("[RESET] finished after the watchdog had already released the HMI")
+			// Preserve the gate after a timeout; an operator restart is required.
+		}
 		if stopRequested {
 			logger.Debug("stopping reset system worker")
 			return
@@ -123,22 +203,69 @@ func runSystemReset() (stopRequested bool) {
 			dev.Name, uint32(dev.PDODI.Load()), available, pot, not))
 	}
 
-	// Stop every producer before rebuilding the listener channels.
+	// Invalidate execution first; completion is no longer permission to advance.
+	dt.ExecController.Abort()
+	abortSequences("RESET")
+	setResetStage("stop ECS wait / position polling")
 	stopECSCheck()
+	channels.NotifyCmdComplete()
+	channels.ReleaseSingleModeWait()
+	if channels.ResetProgramFunc != nil {
+		channels.ResetProgramFunc()
+	}
+	drainActionQueue()
 	stopDriverPolling()
+	setResetStage("stop action listener")
 	stopDriverActionListener()
 	waitForFlagFalse(&isActionListening, 2*time.Second, "listenDriverAction")
+	if isActionListening.Load() {
+		resetStuck.Store(true)
+		statusnotifier.SocketMessage("reset_done", "reset failed")
+		statusnotifier.Alarm("Reset failed: driver action listener did not exit; restart required")
+		return false
+	}
+	// The action listener starts program moves in separate goroutines.
+	// Wait for the active move to unwind while the status listener is alive.
+	setResetStage("wait for pending move")
+	deadline := time.Now().Add(3 * time.Second)
+	for !motionMu.TryLock() {
+		if time.Now().After(deadline) {
+			resetStuck.Store(true)
+			statusnotifier.SocketMessage("reset_done", "reset failed")
+			statusnotifier.Alarm("Reset failed: pending move did not exit; restart required")
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	motionMu.Unlock()
+	setResetStage("wait for program executor")
+	if channels.ProgramQuiescedFunc != nil {
+		deadline := time.Now().Add(3 * time.Second)
+		for !channels.ProgramQuiescedFunc() {
+			if time.Now().After(deadline) {
+				resetStuck.Store(true)
+				statusnotifier.SocketMessage("reset_done", "reset failed")
+				statusnotifier.Alarm("Reset failed: program executor did not exit; restart required")
+				return false
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	setResetStage("stop status listener")
 	stopDriveStatusListener()
 	waitForFlagFalse(&isStatusListening, 2*time.Second, "listenDriverStatus")
+	if isStatusListening.Load() {
+		resetStuck.Store(true)
+		statusnotifier.SocketMessage("reset_done", "reset failed")
+		statusnotifier.Alarm("Reset failed: status listener did not exit; restart required")
+		return false
+	}
+	setResetStage("stop error / IO polling")
 	stopErrorPolling()
 	stopPollIOStat()
-	doneDriverAction()
-
-	// "reset" alone does not set StopExecution, so a program can retain runMu
-	// after reset_done. Stop it first, then clear its resume state.
-	channels.WriteCommandExecInput("stop_prog_exec", "")
-	channels.WriteCommandExecInput("reset", "")
+	setResetStage("release waiting program command")
 	channels.NotifyCmdComplete()
+	channels.ReleaseSingleModeWait()
 
 	if !IsPDOActive() {
 		logger.Error("[RESET] FATAL: PDO cyclic is not active — restart required")
@@ -166,7 +293,9 @@ func runSystemReset() (stopRequested bool) {
 
 	// A plain fault reset only touches drives with statusword bit 3 set. The
 	// servo cycle also recovers non-faulted drives stuck after jog/quick-stop.
+	setResetStage("servo cycle")
 	forceServoCycle(masterDevices)
+	setResetStage("drive fault reset")
 	resetOK := PDOFaultReset(masterDevices)
 
 	// Direct channel writers can still queue duplicates; discard true requests.
@@ -184,6 +313,7 @@ func runSystemReset() (stopRequested bool) {
 
 drained:
 	time.Sleep(100 * time.Millisecond)
+	setResetStage("restart listeners")
 	restartResetListeners()
 
 	// Clear latched POT/NOT and transient motion state only after the status
@@ -195,6 +325,7 @@ drained:
 	}
 	pollDriveError(masterDevices)
 
+	setResetStage("post-reset drive check")
 	allOperational := true
 	postResetAlarm := ""
 	for _, dev := range masterDevices {
@@ -251,6 +382,7 @@ drained:
 	}
 
 	logger.Info("resetting driver completed....")
+	setResetStage("done")
 	if !resetOK || !allOperational {
 		if allOperational {
 			postResetAlarm = "Drive fault could not be cleared — check alarm code and try again"
@@ -294,8 +426,12 @@ func restartResetListeners() {
 	pollIOStat(masterDevices)
 }
 
-// StopSystem stops all listeners and powers off drives cleanly.
+// StopSystem stops all listeners and powers off drives cleanly. Use the
+// same lifecycle owner as InitMaster and StopPDOCyclic so duplicate OTA/
+// signal teardown cannot race bring-up or another listener shutdown.
 func StopSystem() {
+	pdoCyclicMu.Lock()
+	defer pdoCyclicMu.Unlock()
 	if !HasDriverConnected() {
 		return
 	}
@@ -310,26 +446,23 @@ func StopSystem() {
 	// ShutdownMasters implements the 3-phase PDO shutdown:
 	// arm pdoShutdownActive → poll PDS safe → StopPDOCyclic + ecrt_release_master.
 	// This is the only correct way to stop without triggering Err88.2.
-	ShutdownMasters()
+	shutdownMastersLocked()
 }
 
 // ResetNow handles a reset request immediately (HMI / CMM / hardware input).
 func ResetNow(checkMotorRunning bool) {
-	abortSequences("RESET")
-	if n := drainActionQueue(); n > 0 {
-		logger.Warn("[PRIORITY] RESET: discarded ", n, " pending command(s)")
-	}
-	// A discarded "jog released" must not leave the table jogging.
+	// Admission closes synchronously; the recovery worker remains asynchronous.
+	performSysReset(checkMotorRunning)
+}
+
+// ZeroJogSpeedNow sets the jog speed of every jogging drive to 0 directly in
+// the cyclic data, without going through the action queue. Used when a
+// "jog released" could not be queued: the table must never keep jogging.
+func ZeroJogSpeedNow(reason string) {
 	for _, d := range getMasterDevices() {
 		if d != nil && d.IsJogEnabled() {
 			_ = d.SetTargetVelocityPDO(0)
-			logger.Warn("[PRIORITY] RESET: jog speed set to 0 for drive ", d.Name)
+			logger.Warn("[PRIORITY] ", reason, ": jog speed set to 0 for drive ", d.Name)
 		}
 	}
-	go func() {
-		// Give the action listener a moment to leave the aborted wait, so the
-		// reset's own listener shutdown is not queued behind it.
-		waitActionIdle(1 * time.Second)
-		performSysReset(checkMotorRunning)
-	}()
 }

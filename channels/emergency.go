@@ -20,6 +20,35 @@ import "sync/atomic"
 // emergencySeq counts emergencies. A program run records the value when it
 // starts; if the counter has changed the run is dead even after the latch has
 // been cleared by Reset, so a late-waking goroutine can never resume it.
+// resetState is an atomic epoch and admission gate: odd means reset in progress.
+var resetState atomic.Uint64
+
+// BeginReset closes admission and invalidates all pre-reset requests atomically.
+func BeginReset() bool {
+	for {
+		state := resetState.Load()
+		if state&1 != 0 {
+			return false
+		}
+		if resetState.CompareAndSwap(state, state+1) {
+			return true
+		}
+	}
+}
+
+// EndReset is called only when the reset worker has finished.
+func EndReset() {
+	for {
+		state := resetState.Load()
+		if state&1 == 0 || resetState.CompareAndSwap(state, state+1) {
+			return
+		}
+	}
+}
+
+func ResetActive() bool { return resetState.Load()&1 != 0 }
+func ResetStamp() uint64 { return resetState.Load() }
+
 var (
 	emergencyActive atomic.Bool
 	emergencySeq    atomic.Uint64

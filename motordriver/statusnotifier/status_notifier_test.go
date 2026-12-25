@@ -17,6 +17,7 @@ package statusnotifier
 //   go test -tags unit ./motordriver/statusnotifier/...
 
 import (
+	"time"
 	"EtherCAT/channels"
 	"testing"
 )
@@ -577,5 +578,29 @@ func TestDriverError_ValidCode_FiresAlarm(t *testing.T) {
 	DriverError(65280 + 14) // errID=14
 	if len(ch) == 0 {
 		t.Error("DriverError(valid): expected channel messages")
+	}
+}
+
+// io_status: only on change, plus a refresh - never ~100/s of identical data.
+func TestIOStatusWorthSending_OnlyChangesAndRefresh(t *testing.T) {
+	now := time.Unix(1000, 0)
+	origNow := ioStatusNow
+	ioStatusNow = func() time.Time { return now }
+	defer func() { ioStatusNow = origNow }()
+	st := channels.IOStatus{CL: true}
+	if !ioStatusWorthSending("TIO", st) {
+		t.Fatal("first status must be sent")
+	}
+	now = now.Add(10 * time.Millisecond)
+	if ioStatusWorthSending("TIO", st) {
+		t.Fatal("unchanged status 10 ms later must not be sent")
+	}
+	st.DCL = true
+	if !ioStatusWorthSending("TIO", st) {
+		t.Fatal("a change must be sent at once")
+	}
+	now = now.Add(ioStatusRefresh)
+	if !ioStatusWorthSending("TIO", st) {
+		t.Fatal("refresh must be sent after ioStatusRefresh")
 	}
 }

@@ -2,6 +2,7 @@ package motordriver
 
 import (
 	channels "EtherCAT/channels"
+	dt "EtherCAT/datatypes"
 	logger "EtherCAT/logger"
 	statusnotifier "EtherCAT/motordriver/statusnotifier"
 	"EtherCAT/rotaryabs"
@@ -28,6 +29,16 @@ const (
 // that both pass the ECS-HIGH poll, both complete their settle loops, and both
 // call sendECSFinSignal — causing the double finish-signal bug.
 var motionMu sync.Mutex
+
+// ProgramMoveIdle prevents a fresh program from reusing the global completion
+// channel while a previous move is still finishing its physical sequence.
+func ProgramMoveIdle() bool {
+	if actionBusy.Load() || !motionMu.TryLock() {
+		return false
+	}
+	motionMu.Unlock()
+	return true
+}
 
 // lastNormalFinMu guards the fields below, which record the destination and
 // wall-clock time of the most recently sent fin signal on the NORMAL (non
@@ -76,11 +87,22 @@ func sleepMs(ms int) {
 // ----------------------------------------------------------
 
 func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
+	return moveMotorToDegreeScoped(device, degreeToRotate, channels.ResetStamp(), channels.EmergencySeq(), 0)
+}
+
+func moveMotorToDegreeScoped(device *MasterDevice, degreeToRotate float64, stamp, emergencySeq, runID uint64) error {
+	cancelled := func() bool {
+		return channels.ResetActive() || channels.ResetStamp() != stamp ||
+			channels.EmergencyActive() || channels.EmergencySeq() != emergencySeq
+	}
 	// Prevent concurrent executions from each sending a finish signal.
 	// If a move is already in progress (e.g. duplicate channel message or
 	// rapid successive commands), block here until the active move finishes.
 	motionMu.Lock()
 	defer motionMu.Unlock()
+	if cancelled() || (runID != 0 && !dt.ExecController.IsCurrent(runID)) {
+		return fmt.Errorf("move cancelled before start")
+	}
 
 	driverStatus := getCurrentDriverStatus(device.Device.Name)
 	// FIX: Bypass the asynchronous Go channel cache.
@@ -123,7 +145,7 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// ----------------------------------------------------------
 	channels.WriteCommandExecInput("waiting_for_ecs", "")
 	gotEcs := doECSCheck(device, destination)
-	if gotEcs == 0 || gotEcs == 2 {
+	if gotEcs == 0 || gotEcs == 2 || cancelled() {
 		return fmt.Errorf("failed to receive ECS — program stopped or reset")
 	}
 	channels.WriteCommandExecInput("ecs_done", "")
@@ -200,6 +222,9 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 			lastNormalFinMu.Unlock()
 
 			if recentSameDest {
+				if cancelled() {
+					return fmt.Errorf("move cancelled before completion")
+				}
 				logger.Warn("[DEDUP] 'Already at target' for same destination as just-completed move — "+
 					"suppressing duplicate fin signal. dest:", destination,
 					"lastNormalFinDest:", lastNormalFinDest,
@@ -220,14 +245,18 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 				if _, clampErr := hasClamped(device, envSettings); clampErr != nil {
 					logger.Error("[FAST-PATH] clamp failed:", clampErr)
 					statusnotifier.Alarm(clampErr.Error())
-					doneDriverAction()
 					return clampErr
 				}
 			}
-			sendECSFinSignal(device)
+			if cancelled() {
+				return fmt.Errorf("move cancelled before FIN")
+			}
+			if err := sendECSFinSignal(device); err != nil {
+				return err
+			}
 
 			channels.WriteCommandExecInput("waiting_for_ecs", "")
-			if z := doECSCheckZero(device, destination); z == 0 || z == 2 {
+			if z := doECSCheckZero(device, destination); z == 0 || z == 2 || cancelled() {
 				return fmt.Errorf("failed to receive ECS zero")
 			}
 			channels.WriteCommandExecInput("ecs_done", "")
@@ -238,6 +267,9 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 		}
 	}
 
+	if cancelled() {
+		return fmt.Errorf("move cancelled before motion")
+	}
 	var rotErr error
 	var completedDirection movementDirectionPlan
 	if driverStatusAfterECS.mode == "ABS" {
@@ -284,10 +316,7 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 		errMsg := fmt.Sprintf("[PDO-PP] move failed: %v", rotErr)
 		logger.Error(errMsg)
 		statusnotifier.Alarm(errMsg)
-		// CRITICAL: call doneDriverAction so the executor does NOT hang forever on
-		// WaitExecuteNextCommand(). Without this, a failed move blocks the program
-		// indefinitely — the user would have to manually click Stop every time.
-		doneDriverAction()
+		// The scoped action dispatcher cancels the run before releasing its wait.
 		return rotErr
 	}
 
@@ -309,7 +338,12 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// ----------------------------------------------------------
 	// Send finish signal and stamp the deduplication tracker
 	// ----------------------------------------------------------
-	sendECSFinSignal(device)
+	if cancelled() {
+		return fmt.Errorf("move cancelled before FIN")
+	}
+	if err := sendECSFinSignal(device); err != nil {
+		return err
+	}
 
 	// Record this destination + time so the "already at target" fast path can
 	// detect a rapid duplicate command from the executor and suppress the
@@ -323,7 +357,7 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// Wait for ECS zero
 	// ----------------------------------------------------------
 	channels.WriteCommandExecInput("waiting_for_ecs", "")
-	if z := doECSCheckZero(device, destination); z == 0 || z == 2 {
+	if z := doECSCheckZero(device, destination); z == 0 || z == 2 || cancelled() {
 		return fmt.Errorf("failed to receive ECS zero")
 	}
 	channels.WriteCommandExecInput("ecs_done", "")

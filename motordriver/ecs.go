@@ -8,18 +8,22 @@ import (
 	logger "EtherCAT/logger"
 	"EtherCAT/settings"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 var stopECSCheckChan chan bool
 var isECSCheckInProgress atomic.Bool
+var ecsWaitMu sync.Mutex
 
 func init() {
 	stopECSCheckChan = make(chan bool, 1)
 }
 
 func stopECSCheck() {
+	ecsWaitMu.Lock()
+	defer ecsWaitMu.Unlock()
 	if isECSCheckInProgress.Load() {
 		select {
 		case stopECSCheckChan <- true:
@@ -27,6 +31,27 @@ func stopECSCheck() {
 		}
 	}
 	isECSCheckInProgress.Store(false)
+}
+
+// Each wait receives a new cancellation channel; a token meant for the
+// previous motion cannot cancel the next one.
+func beginECSWait() chan bool {
+	ecsWaitMu.Lock()
+	defer ecsWaitMu.Unlock()
+	stopECSCheckChan = make(chan bool, 1)
+	isECSCheckInProgress.Store(true)
+	if channels.ResetActive() || channels.EmergencyActive() {
+		stopECSCheckChan <- true
+	}
+	return stopECSCheckChan
+}
+
+func endECSWait(ch chan bool) {
+	ecsWaitMu.Lock()
+	defer ecsWaitMu.Unlock()
+	if stopECSCheckChan == ch {
+		isECSCheckInProgress.Store(false)
+	}
 }
 
 // -------------------------------------------------------------------
@@ -99,10 +124,9 @@ func waitForECS(masterDevice *MasterDevice) (int, error) {
 		return 0, fmt.Errorf("waitForECS: Driver not initialised for device %s — check InitMaster", masterDevice.Name)
 	}
 
-	isECSCheckInProgress.Store(true)
-	ecsStat, err := driver.receivedECS(masterDevice, operation, stopECSCheckChan), nil
-	isECSCheckInProgress.Store(false)
-	return ecsStat, err
+	cancel := beginECSWait()
+	defer endECSWait(cancel)
+	return driver.receivedECS(masterDevice, operation, cancel), nil
 }
 
 // -------------------------------------------------------------------
@@ -121,13 +145,13 @@ func waitForECSZero(masterDevice *MasterDevice) (int, error) {
 		return 0, fmt.Errorf("waitForECSZero: Driver not initialised for device %s — check InitMaster", masterDevice.Name)
 	}
 
-	isECSCheckInProgress.Store(true)
-	defer func() { isECSCheckInProgress.Store(false) }()
+	cancel := beginECSWait()
+	defer endECSWait(cancel)
 
 	logger.Info("Waiting indefinitely for ECS to go LOW via driver interface...")
 
 	// Pass the stop channel to the driver so it can break out if the user hits Reset
-	ecsStat := driver.receivedECSZero(masterDevice, operation, stopECSCheckChan)
+	ecsStat := driver.receivedECSZero(masterDevice, operation, cancel)
 
 	return ecsStat, nil
 }
@@ -141,6 +165,16 @@ func sendECSFinSignal(device *MasterDevice) error {
 	driverSettings := settings.GetDriverSettings(device.Name)
 	if driverSettings.FinishSignal == 0 {
 		return nil
+	}
+
+	// External (Pi GPIO) FIN output, if enabled: ON for exactly as long as
+	// the drive's FIN pulse below (same timing setting), OFF on every return.
+	if setExternalFin(true) {
+		logger.Info("[FIN-GPIO] FIN on")
+		defer func() {
+			setExternalFin(false)
+			logger.Info("[FIN-GPIO] FIN off")
+		}()
 	}
 
 	// ==========================================

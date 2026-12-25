@@ -293,7 +293,14 @@ func pollDriveError(avilableDevices []*MasterDevice) error {
 // This runs before PDO polling is active, so a hardware emergency that survives
 // startup fault reset is visible immediately instead of waiting for the poller.
 func notifySetupDriveFault(device *MasterDevice) {
-	statusword, _ := readDriveStatuswordSDO(device)
+	statusword, ok := readDriveStatuswordSDO(device)
+	if !ok {
+		logger.Warn("[STARTUP] ", device.Name, " fault status unavailable (SDO communication error)")
+		return
+	}
+	if statusword&0x0008 == 0 {
+		return
+	}
 	errCode, _ := readDriveErrorCodeSDO(device)
 	publishDriveFault(device, errCode, statusword, "[STARTUP-SETUP-FAULT]")
 }

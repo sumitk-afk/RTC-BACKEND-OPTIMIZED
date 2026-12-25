@@ -168,3 +168,151 @@ func TestNotifySingleModeComplete_WhenOpen_SendsMessage(t *testing.T) {
 	}
 	<-SingleModeChannel // drain
 }
+
+// ── Reset freeze after hardware emergency: no completion/input send may block ──
+
+func TestNotifyCmdComplete_DoubleNotifyNeverBlocks(t *testing.T) {
+	// Drain anything left by other tests.
+	select {
+	case <-CommandExecStatusChannel:
+	default:
+	}
+	OpenWaitChannel()
+	done := make(chan struct{})
+	go func() {
+		// The stop handler and the motor driver both report completion
+		// while nobody is reading any more (program already cancelled).
+		cmdCompleteMu.Lock()
+		isChannelOpen = true
+		cmdCompleteMu.Unlock()
+		NotifyCmdComplete()
+		cmdCompleteMu.Lock()
+		isChannelOpen = true // the old race: second sender still saw "open"
+		cmdCompleteMu.Unlock()
+		NotifyCmdComplete()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("NotifyCmdComplete blocked with a full completion buffer")
+	}
+}
+
+func TestOpenWaitChannel_DropsStaleCompletion(t *testing.T) {
+	select {
+	case CommandExecStatusChannel <- CommandExecStatus{Completed: true}: // stale
+	default:
+	}
+	OpenWaitChannel()
+	select {
+	case <-CommandExecStatusChannel:
+		t.Fatal("stale completion would release the next command before it ran")
+	default:
+	}
+	NotifyCmdComplete()
+	WaitTillCmdComplete()
+}
+
+func TestWriteCommandExecInput_FullQueueDoesNotHangForever(t *testing.T) {
+	orig := CommandExecInputChannel
+	CommandExecInputChannel = make(chan CommandExecInput, 1)
+	defer func() { CommandExecInputChannel = orig }()
+	CommandExecInputChannel <- CommandExecInput{InputType: "x"} // nobody reads
+	start := time.Now()
+	WriteCommandExecInput("stop_prog_exec", "")
+	if d := time.Since(start); d > cmdExecInputSendTimeout+time.Second {
+		t.Fatalf("WriteCommandExecInput waited %v", d)
+	}
+}
+
+func TestNotifySingleModeComplete_NoReaderDoesNotHangForever(t *testing.T) {
+	isSingleModeOpen = true
+	defer func() { isSingleModeOpen = false }()
+	done := make(chan struct{})
+	go func() { NotifySingleModeComplete(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("NotifySingleModeComplete blocked forever")
+	}
+}
+
+func TestSendDriverAction_FullQueueReturnsFalseInsteadOfHanging(t *testing.T) {
+	orig := DriverActionChannel
+	DriverActionChannel = make(chan DriverAction, 1)
+	defer func() { DriverActionChannel = orig }()
+	DriverActionChannel <- DriverAction{Action: "X"} // listener stuck, queue full
+	start := time.Now()
+	if SendDriverAction(DriverAction{Action: "STOP_JOG"}) {
+		t.Fatal("reported queued into a full queue")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatal("waited too long")
+	}
+}
+
+// Stop/Reset/Emergency while a single-block program waits for "next line"
+// must release it (it used to stay blocked forever and hold the run lock).
+func TestReleaseSingleModeWait_StopReleasesWaitingProgram(t *testing.T) {
+	OpenSingleModeChannel()
+	got := make(chan bool, 1)
+	go func() { got <- WaitTillSingleModeComplete() }()
+	time.Sleep(20 * time.Millisecond)
+	ReleaseSingleModeWait()
+	select {
+	case completed := <-got:
+		if completed {
+			t.Fatal("a Stop release must report 'not completed' so the program stops")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("program still blocked after Stop")
+	}
+}
+
+func TestReleaseSingleModeWait_BeforeWaitStillReleases(t *testing.T) {
+	OpenSingleModeChannel()
+	ReleaseSingleModeWait() // Stop arrives just before the program reaches the wait
+	done := make(chan bool, 1)
+	go func() { done <- WaitTillSingleModeComplete() }()
+	select {
+	case completed := <-done:
+		if completed {
+			t.Fatal("expected cancelled")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("early Stop was lost - program blocked")
+	}
+}
+
+func TestNextLine_StillWorksNormally(t *testing.T) {
+	OpenSingleModeChannel()
+	done := make(chan bool, 1)
+	go func() { done <- WaitTillSingleModeComplete() }()
+	time.Sleep(10 * time.Millisecond)
+	NotifySingleModeComplete()
+	if !<-done {
+		t.Fatal("next line must report completed")
+	}
+}
+
+// The HMI step-jog button stays locked until step_mode_completed: the reply
+// must survive a momentarily full UI queue.
+func TestStepModeComplete_FullUIQueueStillDelivered(t *testing.T) {
+	orig := BroadCastUIChannel
+	BroadCastUIChannel = make(chan SocketMessage, 1)
+	defer func() { BroadCastUIChannel = orig }()
+	BroadCastUIChannel <- SocketMessage{Event: "io_status"} // queue full
+	done := make(chan struct{})
+	go func() { StepModeComplete(); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	<-BroadCastUIChannel // UI listener catches up
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("StepModeComplete did not return")
+	}
+	if m := <-BroadCastUIChannel; m.Event != "step_mode_completed" {
+		t.Fatalf("got %q, want step_mode_completed", m.Event)
+	}
+}

@@ -88,9 +88,11 @@ func verifyA6AbsoluteParameters(dev *MasterDevice) string {
 	for _, c := range checks {
 		// I32 buffer: IgH accepts a smaller object (U16/I16) into a larger,
 		// zero-initialised buffer, so the exact object size need not be known.
-		v, err := SDOUpload(dev.Master, dev.Position, ethercatDevice.Step{
+		step := ethercatDevice.Step{
 			Name: c.name, Address: c.index, SubIndex: 0, DataType: "I32",
-		})
+		}
+		// The pre-activation SDO reader owns the bounded retry policy.
+		v, err := SDOUpload(dev.Master, dev.Position, step)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s (0x%04X) could not be read: %v", c.name, c.index, err))
 			continue

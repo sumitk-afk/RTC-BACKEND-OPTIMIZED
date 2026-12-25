@@ -24,10 +24,14 @@ func (d CommandHandler) Handle(cmd dt.Command, execContext *dt.ExecutionContext)
 		channels.OpenWaitChannel()
 		driverAction := channels.DriverAction{Action: "SET_RPM", Value: "20"}
 		//send the rpm value to driver action listener
-		channels.DriverActionChannel <- driverAction
+		if !execContext.SubmitProgramAction(driverAction) {
+			return results
+		}
 
 		//wait for the signal back from driver that rpm set successfully
-		channels.WaitTillCmdComplete()
+		if !execContext.WaitForProgramAction() {
+			return results
+		}
 	}
 	execContext.MoveNextLine()
 	return results

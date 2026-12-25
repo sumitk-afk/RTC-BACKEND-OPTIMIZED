@@ -376,44 +376,27 @@ func TestDriverCurrentStatus_Reset_ClearsMotionFields(t *testing.T) {
 	}
 }
 
-// ─── setDirection ─────────────────────────────────────────────────────────────
+// ─── commitMovementDirection ───────────────────────────────────────────
 
-func TestSetDirection_ShortestPathDisabled_DoesNotBlock(t *testing.T) {
+// With the status listener disabled, committing an already planned physical
+// direction must not wait on the status channel.
+func TestCommitMovementDirection_ListenerDisabledDoesNotBlock(t *testing.T) {
+	previous := isStatusListening.Load()
 	isStatusListening.Store(false)
-	channels.BroadCastDriveStatusChannel = make(chan channels.DriverStatus, 10)
+	t.Cleanup(func() { isStatusListening.Store(previous) })
 	d := stubDevice("A")
-	done := make(chan struct{})
-	go func() { setDirection(d, driverCurrentStatus{shortestPathEnabled: false}, -45.0); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(200 * time.Millisecond):
-		t.Error("setDirection (shortest off) blocked >200ms")
-	}
-}
-
-func TestSetDirection_ShortestPathEnabled_NegativeDegree_DoesNotBlock(t *testing.T) {
-	isStatusListening.Store(false)
-	channels.BroadCastDriveStatusChannel = make(chan channels.DriverStatus, 10)
-	d := stubDevice("A")
-	done := make(chan struct{})
-	go func() { setDirection(d, driverCurrentStatus{shortestPathEnabled: true}, -30.0); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(200 * time.Millisecond):
-		t.Error("setDirection (CCW) blocked >200ms")
-	}
-}
-
-func TestSetDirection_ShortestPathEnabled_PositiveDegree_DoesNotBlock(t *testing.T) {
-	isStatusListening.Store(false)
-	channels.BroadCastDriveStatusChannel = make(chan channels.DriverStatus, 10)
-	d := stubDevice("A")
-	done := make(chan struct{})
-	go func() { setDirection(d, driverCurrentStatus{shortestPathEnabled: true}, 30.0); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(200 * time.Millisecond):
-		t.Error("setDirection (CW) blocked >200ms")
+	for _, degree := range []float64{-45, 30, 0} {
+		plan := planMovementDirection(driverCurrentStatus{direction: 1}, degree)
+		done := make(chan struct{})
+		go func() {
+			commitMovementDirection(d, plan)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatalf("commitMovementDirection blocked for degree=%v", degree)
+		}
 	}
 }
 

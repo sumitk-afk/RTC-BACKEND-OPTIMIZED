@@ -173,6 +173,10 @@ func (a6 A6Minas) receivedECS(masterDevice *MasterDevice, operation ethercatDevi
 			// FIX: Read instantly from memory if PDO is running, otherwise fallback to SDO
 			if masterDevice.PdoDIReady {
 				inputStatus = int(masterDevice.PDODI.Load())
+				if !freshCompletePDO(masterDevice) || inputStatus == 0 {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
 			} else {
 				inputStatus, err = readECSSignal(masterDevice)
 				if err != nil {
@@ -201,6 +205,10 @@ func (a6 A6Minas) receivedECSZero(masterDevice *MasterDevice, operation ethercat
 
 			if masterDevice.PdoDIReady {
 				inputStatus = int(masterDevice.PDODI.Load())
+				if !freshCompletePDO(masterDevice) || inputStatus == 0 {
+					time.Sleep(10 * time.Millisecond)
+					continue
+				}
 			} else {
 				inputStatus, err = readECSSignal(masterDevice)
 				if err != nil {
@@ -213,12 +221,25 @@ func (a6 A6Minas) receivedECSZero(masterDevice *MasterDevice, operation ethercat
 				// Double-check stability for 100ms
 				stable := true
 				for i := 0; i < 5; i++ {
-					time.Sleep(20 * time.Millisecond)
+					select {
+					case <-stopECSChan:
+						return 2
+					case <-time.After(20 * time.Millisecond):
+					}
 					var checkVal int
 					if masterDevice.PdoDIReady {
 						checkVal = int(masterDevice.PDODI.Load())
+						if !freshCompletePDO(masterDevice) || checkVal == 0 {
+							stable = false
+							break
+						}
 					} else {
-						checkVal, _ = readECSSignal(masterDevice)
+						var readErr error
+						checkVal, readErr = readECSSignal(masterDevice)
+						if readErr != nil {
+							stable = false
+							break
+						}
 					}
 					if (checkVal & 0x01) != 0 {
 						stable = false
@@ -369,7 +390,7 @@ func (a6 A6Minas) ioStatusListener(masterDev *MasterDevice, stop <-chan struct{}
 			sw := uint16(masterDev.PDOStatus.Load() & 0xFFFF)
 			// A table held clamped through Reset stays servo OFF (Ready To
 			// Switch On) on purpose; real PDO frames are flowing then too.
-			if sw&0x006F == 0x0027 || (holdClampOnReset(masterDev) && heldClampStateOK(sw)) {
+			if freshCompletePDO(masterDev) && (sw&0x006F == 0x0027 || (holdClampOnReset(masterDev) && heldClampStateOK(sw))) {
 				pdoStabilised = true
 				logger.Info("[IO] PDO stabilised, drive in Operation Enabled — enabling NOT/POT protection for:", masterDev.Name)
 				break
@@ -385,11 +406,10 @@ func (a6 A6Minas) ioStatusListener(masterDev *MasterDevice, stop <-chan struct{}
 			// This should not happen under normal conditions with a 10s window.
 			// If it does, the drive likely failed to reach Op Enabled at all
 			// (hardware fault, cable issue, or Error 80 at startup).
-			// NOT/POT protection remains disabled — motion is still allowed
-			// but hardware limit switch protection will not trigger automatically.
+			// Keep checking later samples; successful fault recovery can occur
+			// after the startup window.
 			logger.Warn("[IO] Drive did not reach Operation Enabled within 10s — "+
-				"NOT/POT hardware limit protection disabled for this session. "+
-				"Check for startup faults (Error 80, cable, drive power):", masterDev.Name)
+				"waiting for valid drive feedback before enabling NOT/POT monitoring: ", masterDev.Name)
 		}
 	} else {
 		pdoStabilised = true // SDO path has no startup race
@@ -399,12 +419,8 @@ func (a6 A6Minas) ioStatusListener(masterDev *MasterDevice, stop <-chan struct{}
 	lastNOT := false
 	invalidSince := false
 	lastHWReset := false
-	if masterDev.PdoDIReady {
-		initialDI := int(masterDev.PDODI.Load())
-		lastNOT = (initialDI & (1 << 2)) == 0
-		lastPOT = (initialDI & (1 << 1)) == 0
-	}
-
+	// The first valid active input must be handled, not treated as
+	// a previously acknowledged limit.
 	for {
 		select {
 		case <-stop:
@@ -444,6 +460,16 @@ func (a6 A6Minas) ioStatusListener(masterDev *MasterDevice, stop <-chan struct{}
 		if invalidSince {
 			invalidSince = false
 			logger.Info(fmt.Sprintf("[IO] %s: input data valid again di=0x%08X", masterDev.Name, uint32(inputStatus)))
+		}
+
+		if !pdoStabilised && masterDev.PdoDIReady && freshCompletePDO(masterDev) {
+			sw := uint16(masterDev.PDOStatus.Load() & 0xFFFF)
+			if sw&0x006F == 0x0027 || (holdClampOnReset(masterDev) && heldClampStateOK(sw)) {
+				pdoStabilised = true
+				// Treat already-active limits as new observations.
+				lastPOT, lastNOT = false, false
+				logger.Info("[IO] recovered PDO feedback; NOT/POT monitoring re-enabled for ", masterDev.Name)
+			}
 		}
 
 		var ioStat statusnotifier.IOStatus
@@ -705,11 +731,17 @@ func a6ResetMultiTurnPDO(availableDevices []*MasterDevice) error {
 			// CW=0x0006 (Shutdown) transitions: Op Enabled → Ready To Switch On.
 			// The drive may pass briefly through 0x0023 during this transition.
 			// Accepting 0x0023 fired the SDO too early — hence the abort.
-			if sw == 0x0021 || (wasError40 && rawSW&0x0008 != 0) {
-				break
+			if freshCompletePDO(d) {
+				wasError40 = wasError40 || normalizeErrorCode(int(d.PDOErr.Load()&0xFFFF)) == 40
+				if sw == 0x0021 || (wasError40 && rawSW&0x0008 != 0) {
+					break
+				}
 			}
 			if time.Now().After(deadline) {
 				d.pdoMTResetActive.Store(false)
+				if !freshCompletePDO(d) {
+					return fmt.Errorf("[MT-PDO] no fresh complete EtherCAT feedback; encoder clear not attempted")
+				}
 				return fmt.Errorf("[MT-PDO] timeout waiting for Ready To Switch On sw=0x%04X",
 					uint16(d.PDOStatus.Load()))
 			}
@@ -751,10 +783,26 @@ func a6ResetMultiTurnPDO(availableDevices []*MasterDevice) error {
 			// Without this the A6 rejects the trigger even after function select ACK.
 			time.Sleep(interStepDelay)
 
+            if nativeLiveActive.Load() {
+                kind := uint32(nativeLiveSDOMTTrigger)
+                if i == 0 { kind = nativeLiveSDOMTSelect }
+                if err := nativeLiveWriteSDO(d, kind, s.val); err != nil {
+                    // Stay held off after a partially completed encoder clear.
+                    return fmt.Errorf("[MT-PDO] native step %d: %w", i, err)
+                }
+                logger.Info(fmt.Sprintf("[MT-PDO] native step %d ACK: %s", i, s.name))
+                continue
+            }
+
 			// Pause the cyclic task — gives this goroutine exclusive mailbox access.
 			d.SDOExclusive.Store(true)
 			time.Sleep(sdoDrainDelay) // drain any ecrt_master_receive already in flight
 
+			if !nativeMasterAccess.enter() {
+				d.SDOExclusive.Store(false)
+				d.pdoMTResetActive.Store(false)
+				return fmt.Errorf("[MT-PDO] master stopping or retired")
+			}
 			var abortCode C.uint32_t
 			val := C.uint32_t(s.val) // holds the value; sdo_download reads s.size bytes from it
 			rc := C.sdo_download(
@@ -766,6 +814,7 @@ func a6ResetMultiTurnPDO(availableDevices []*MasterDevice) error {
 				s.size,
 				&abortCode,
 			)
+			nativeMasterAccess.leave()
 			d.SDOExclusive.Store(false)
 
 			if rc < 0 {
@@ -826,7 +875,7 @@ func recoverA6Error40AfterMultiTurn(d *MasterDevice) error {
 
 	logger.Info("[MT-PDO] Error 40 detected before multiturn reset; requesting CiA-402 fault reset for:", d.Name)
 	if !PDOFaultReset([]*MasterDevice{d}) {
-		return fmt.Errorf("[MT-PDO] encoder clear completed but CiA-402 fault reset failed for %s: sw=0x%04X error=%d",
+		return fmt.Errorf("[MT-PDO] encoder clear acknowledged but drive fault persists for %s: sw=0x%04X error=%d; check encoder connection and follow drive power-cycle recovery procedure",
 			d.Name,
 			uint16(d.PDOStatus.Load()&0xFFFF),
 			normalizeErrorCode(int(d.PDOErr.Load()&0xFFFF)))
@@ -843,7 +892,7 @@ func recoverA6Error40AfterMultiTurn(d *MasterDevice) error {
 		operationEnabled := sw&0x006F == 0x0027
 		errorClear := errCode == 0
 
-		if faultClear && operationEnabled && errorClear {
+		if freshCompletePDO(d) && faultClear && operationEnabled && errorClear {
 			if stableFrom.IsZero() {
 				stableFrom = time.Now()
 			} else if time.Since(stableFrom) >= stableWindow {

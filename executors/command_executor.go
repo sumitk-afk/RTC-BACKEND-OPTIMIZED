@@ -123,6 +123,14 @@ func Initialize() error {
 
 	execContext.Reset()
 	channels.RegisterPreparedRunProgramFunc(RunCodeFilePrepared)
+	channels.ResetProgramFunc = ResetExecutingProgram
+	channels.ProgramQuiescedFunc = func() bool {
+		if !runMu.TryLock() {
+			return false
+		}
+		runMu.Unlock()
+		return true
+	}
 	return nil
 }
 
@@ -158,6 +166,10 @@ func setDriveSettings() {
 }
 
 func CompileProgram(fileName string) error {
+	if !runMu.TryLock() {
+		return channels.ErrProgramBusy
+	}
+	defer runMu.Unlock()
 	commands, err := createCommands(fileName)
 	if err != nil {
 		return err
@@ -327,6 +339,9 @@ func replaySetupCommands(commands []dt.Command, startLine int) {
 		"] to restore drive context before line", startLine)
 
 	for i := 0; i < startLine && i < len(commands); i++ {
+		if runInterrupted() {
+			return
+		}
 		cmd := commands[i]
 		commandToExec := yamlConfig.Execution.GetCommand(cmd.Cmd)
 
@@ -375,6 +390,11 @@ func RunCodeFile(fileName string) error {
 }
 
 func RunCodeFilePrepared(fileName string, prepare func() error) error {
+	startResetStamp := channels.ResetStamp()
+	startEmergencySeq := channels.EmergencySeq()
+	if channels.ResetActive() {
+		return fmt.Errorf("cannot run program while reset is in progress")
+	}
 	file := filepath.Base(fileName)
 	logger.Info("executing program file", file)
 
@@ -387,8 +407,27 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 		return channels.ErrProgramBusy
 	}
 	defer runMu.Unlock()
-
+	if !motor.ProgramMoveIdle() {
+		return channels.ErrProgramBusy
+	}
+	runResetStamp.Store(startResetStamp)
+	runEmergencySeq.Store(startEmergencySeq)
+	runID := dt.ExecController.Begin()
+	execContext.RunID = runID
 	execContext.StopExecution = false
+	defer func() {
+		if runDestructivelyAborted() {
+			clearLastLine()
+			clearUserLine()
+			execContext.NextLineWhenStopped = 0
+			execContext.StopExecution = true
+		}
+		dt.ExecController.Finish(runID)
+		execContext.RunID = 0
+	}()
+	if runInterrupted() {
+		return fmt.Errorf("program start cancelled by reset or emergency")
+	}
 
 	// Only clear the alarm banner if there is no active drive fault.
 	//
@@ -421,6 +460,9 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 	if licErr := validateLicenseBeforeRun(); licErr != nil {
 		return licErr
 	}
+	if runInterrupted() {
+		return fmt.Errorf("program start cancelled")
+	}
 	// Prepare the BPF file only after execution has been reserved.
 	if prepare != nil {
 		if err := prepare(); err != nil {
@@ -447,6 +489,9 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 	execContext.StopExecution = false
 	panicAfter = 0
 
+	if runInterrupted() {
+		return fmt.Errorf("program start cancelled")
+	}
 	channels.NotifyMotorDriver(channels.START_EXECUTION, "", "", 0)
 
 	// Trial (dry-run) validation.
@@ -456,6 +501,10 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 	if errVerify != nil {
 		channels.SendAlarm(errVerify.Error())
 		return errVerify
+	}
+
+	if runInterrupted() {
+		return fmt.Errorf("program validation cancelled")
 	}
 
 	// Restore fields wiped by canExecuteGivenCommands/Reset().
@@ -475,19 +524,33 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 		replaySetupCommands(commands, startLine)
 	}
 
+	if runInterrupted() {
+		return fmt.Errorf("program setup cancelled")
+	}
 	logger.Trace("executing commands from", execContext.NextLineWhenStopped)
-	beginEmergencyScope()
 	execErr := executeCommands(commands, execContext.NextLineWhenStopped)
 
-	if !execContext.StopExecution && !emergencyAbortRequested() {
+	if execErr == nil && !runInterrupted() {
 		channels.NotifyMotorDriver(channels.PROGRAM_EXEC_COMPLETED, "", "A", 0)
-		ResetExecutingProgram()
+		resetExecutionState()
 	}
 	channels.NotifyUIProgramCompleted()
 	return execErr
 }
 
 func ResetExecutingProgram() {
+	dt.ExecController.Abort()
+	channels.NotifyCmdComplete()
+	channels.ReleaseSingleModeWait()
+	if !runMu.TryLock() {
+		// The active run will clear its resume state in its deferred cleanup.
+		return
+	}
+	defer runMu.Unlock()
+	resetExecutionState()
+}
+
+func resetExecutionState() {
 	execContext.StopExecution = true
 	execContext.Reset()
 	clearLastLine()
@@ -518,10 +581,14 @@ func canExecuteGivenCommands(commands []dt.Command) error {
 // dead for good, even after Reset has cleared the latch, so no goroutine that
 // wakes up late can continue it.
 var runEmergencySeq atomic.Uint64
+var runResetStamp atomic.Uint64
 
 // beginEmergencyScope must be called immediately before a real (non-trial)
 // run starts executing commands.
-func beginEmergencyScope() { runEmergencySeq.Store(channels.EmergencySeq()) }
+func beginEmergencyScope() {
+	runEmergencySeq.Store(channels.EmergencySeq())
+	runResetStamp.Store(channels.ResetStamp())
+}
 
 // emergencyAbortRequested reports whether the running program must stop NOW
 // and must not start another line. It reads the synchronous emergency latch
@@ -531,154 +598,180 @@ func emergencyAbortRequested() bool {
 	return channels.EmergencyActive() || channels.EmergencySeq() != runEmergencySeq.Load()
 }
 
+func runDestructivelyAborted() bool {
+	return channels.ResetActive() || channels.ResetStamp() != runResetStamp.Load() ||
+		emergencyAbortRequested() ||
+		(execContext.RunID != 0 && dt.ExecController.CancellationReasonFor(execContext.RunID) == dt.CancellationAbort)
+}
+
+func runInterrupted() bool {
+	return runDestructivelyAborted() || execContext.StopExecution ||
+		(execContext.RunID != 0 && !dt.ExecController.IsCurrent(execContext.RunID))
+}
+
 func executeCommands(commands []dt.Command, nextCommandIndex int) error {
-	if execContext.StopExecution {
-		logger.Info("Execution stopped. Unwinding command calls...")
-		return nil
-	}
-
-	// Emergency: never start another line. Emergency is destructive, so the
-	// program restarts from line 0 after Reset.
-	if !execContext.TrialModeActive && emergencyAbortRequested() {
-		logger.Warn("[EXECUTOR] emergency active — program aborted, line", nextCommandIndex, "NOT executed")
-		execContext.StopExecution = true
-		execContext.HasResetted = true
-		execContext.NextLineWhenStopped = 0
-		return nil
-	}
-
-	if nextCommandIndex < 0 || nextCommandIndex >= len(commands) {
-		logger.Trace("command execution completed", nextCommandIndex)
-		return nil
-	}
-
-	if !execContext.TrialModeActive {
-		saveLastLine(nextCommandIndex)
-	}
-
-	// Capture BEFORE the command runs so we can detect explicit jump targets
-	// set by M99/loop handlers vs a stale unchanged value.
-	// This is the double-execution fix: if NextCmdLineToExec was not updated
-	// by a handler we advance sequentially, never re-running the same line.
-	previousNextIdx := execContext.NextCmdLineToExec
-
-	waitForNextBlock, err := executeCommand(commands[nextCommandIndex], &execContext, nextCommandIndex)
-	if err != nil {
-		return err
-	}
-
-	// Emergency during (or right after) this command. An aborted move returns
-	// to here looking like a normal completion, so it must be detected before
-	// the block-wait below and before the next line is chosen. The local
-	// variable is authoritative: execContext.Reset() (run by the reset
-	// handler) clears StopExecution and must not be able to un-stop us.
-	emergencyAbort := !execContext.TrialModeActive && emergencyAbortRequested()
-	if emergencyAbort {
-		logger.Warn("[EXECUTOR] emergency during line", nextCommandIndex,
-			"— next line will NOT be executed")
-		execContext.StopExecution = true
-		execContext.HasResetted = true
-	}
-
-	// RS232: reload file after every command.
-	if IsRS232Enabled() && execContext.ExecutingFilePath != "" {
-		updatedCommands, reloadErr := createCommands(execContext.ExecutingFilePath)
-		if reloadErr == nil {
-			commands = updatedCommands
-			execContext.Commands = updatedCommands
-			logger.Debug("Program file reloaded, total commands:", len(commands))
-		} else {
-			logger.Warn("Could not reload updated program file:", reloadErr)
+	for {
+		if execContext.StopExecution ||
+			(execContext.RunID != 0 && !dt.ExecController.IsCurrent(execContext.RunID) && !runDestructivelyAborted()) {
+			logger.Info("Execution stopped. Unwinding command calls...")
+			return nil
 		}
-	}
 
-	// blockWaitCompleted tracks whether the motion command's ECS/position
-	// wait finished SUCCESSFULLY before stop was requested.
-	//
-	// true  → command fully executed → if stop arrives now, resume at NEXT line
-	// false → command was interrupted mid-wait → resume at SAME line (re-run it)
-	blockWaitCompleted := false
+		// Emergency: never start another line. Emergency is destructive, so the
+		// program restarts from line 0 after Reset.
+		if (!execContext.TrialModeActive || execContext.RunID != 0) && runDestructivelyAborted() {
+			logger.Warn("[EXECUTOR] emergency active — program aborted, line", nextCommandIndex, "NOT executed")
+			execContext.StopExecution = true
+			execContext.HasResetted = true
+			execContext.NextLineWhenStopped = 0
+			return nil
+		}
 
-	if waitForNextBlock && !execContext.TrialModeActive && !emergencyAbort {
-		if IsRS232Enabled() {
-			nextIdx := nextCommandIndex + 1
-			execContext.NextLineWhenStopped = nextIdx
-			saveLastLine(nextIdx)
-			logger.Info("[RS232] Blocking — waiting for external program file update...")
-			waitForProgramFileUpdate(execContext.ExecutingFilePath)
+		if nextCommandIndex < 0 || nextCommandIndex >= len(commands) {
+			logger.Trace("command execution completed", nextCommandIndex)
+			return nil
+		}
 
-			if execContext.StopExecution {
-				if !execContext.TrialModeActive {
-					saveLastLine(execContext.NextLineWhenStopped)
-				}
-				return nil
-			}
+		if !execContext.TrialModeActive {
+			saveLastLine(nextCommandIndex)
+		}
 
-			blockWaitCompleted = true
+		// Capture BEFORE the command runs so we can detect explicit jump targets
+		// set by M99/loop handlers vs a stale unchanged value.
+		// This is the double-execution fix: if NextCmdLineToExec was not updated
+		// by a handler we advance sequentially, never re-running the same line.
+		previousNextIdx := execContext.NextCmdLineToExec
 
+		waitForNextBlock, err := executeCommand(commands[nextCommandIndex], &execContext, nextCommandIndex)
+		if err != nil {
+			return err
+		}
+
+		// Emergency during (or right after) this command. An aborted move returns
+		// to here looking like a normal completion, so it must be detected before
+		// the block-wait below and before the next line is chosen. The local
+		// variable is authoritative: execContext.Reset() (run by the reset
+		// handler) clears StopExecution and must not be able to un-stop us.
+		emergencyAbort := (!execContext.TrialModeActive || execContext.RunID != 0) && runDestructivelyAborted()
+		if execContext.RunID != 0 && !dt.ExecController.IsCurrent(execContext.RunID) {
+			execContext.StopExecution = true
+		}
+		if emergencyAbort {
+			logger.Warn("[EXECUTOR] emergency during line", nextCommandIndex,
+				"— next line will NOT be executed")
+			execContext.StopExecution = true
+			execContext.HasResetted = true
+		}
+
+		// RS232: reload file after every command.
+		if IsRS232Enabled() && execContext.ExecutingFilePath != "" {
 			updatedCommands, reloadErr := createCommands(execContext.ExecutingFilePath)
 			if reloadErr == nil {
 				commands = updatedCommands
 				execContext.Commands = updatedCommands
-				execContext.NextCmdLineToExec = nextCommandIndex + 1
-				logger.Debug("Program file reloaded after RS232 update")
-			}
-		} else {
-			logger.Debug("[EXECUTOR] Standard block-wait (non-RS232)")
-			motor.RefreshCurrentPosition()
-
-			// Set resume to THIS command before waiting so that a stop
-			// arriving during the wait saves the correct (current) line.
-			execContext.NextLineWhenStopped = nextCommandIndex
-			execContext.WaitExecuteNextCommand()
-
-			// If StopExecution is still false, the wait completed normally.
-			if !execContext.StopExecution {
-				blockWaitCompleted = true
-				logger.Debug("[EXECUTOR] Block-wait completed normally for line", nextCommandIndex)
+				logger.Debug("Program file reloaded, total commands:", len(commands))
 			} else {
-				logger.Debug("[EXECUTOR] Block-wait interrupted by stop for line", nextCommandIndex)
+				logger.Warn("Could not reload updated program file:", reloadErr)
 			}
 		}
-	}
 
-	if execContext.StopExecution || emergencyAbort {
-		if execContext.HasResetted || emergencyAbort {
-			// Reset pressed — always restart from line 0.
-			execContext.NextLineWhenStopped = 0
-			logger.Debug("Reset — next start will be line 0")
+		// blockWaitCompleted tracks whether the motion command's ECS/position
+		// wait finished SUCCESSFULLY before stop was requested.
+		//
+		// true  → command fully executed → if stop arrives now, resume at NEXT line
+		// false → command was interrupted mid-wait → resume at SAME line (re-run it)
+		blockWaitCompleted := false
 
-		} else if blockWaitCompleted {
-			// Motion command FINISHED before stop was pressed.
-			// Resume at NEXT line so the completed move is not repeated.
-			execContext.NextLineWhenStopped = nextCommandIndex + 1
-			logger.Debug("Stop after completed line", nextCommandIndex,
-				"— resuming at next line", nextCommandIndex+1)
+		if waitForNextBlock && !execContext.TrialModeActive && !emergencyAbort && !execContext.StopExecution {
+			if IsRS232Enabled() {
+				nextIdx := nextCommandIndex + 1
+				execContext.NextLineWhenStopped = nextIdx
+				saveLastLine(nextIdx)
+				logger.Info("[RS232] Blocking — waiting for external program file update...")
+				waitForProgramFileUpdate(execContext.ExecutingFilePath)
 
-		} else {
-			// Stop arrived DURING execution (motion interrupted or ECS wait).
-			// Resume at SAME line so the move is re-executed fully.
-			execContext.NextLineWhenStopped = nextCommandIndex
-			logger.Debug("Stop during line", nextCommandIndex,
-				"— will re-execute same line on resume")
+				if runDestructivelyAborted() {
+					execContext.HasResetted = true
+					execContext.StopExecution = true
+					execContext.NextLineWhenStopped = 0
+					clearLastLine()
+					return nil
+				}
+				if execContext.StopExecution || (execContext.RunID != 0 && !dt.ExecController.IsCurrent(execContext.RunID)) {
+					if !execContext.TrialModeActive {
+						saveLastLine(execContext.NextLineWhenStopped)
+					}
+					return nil
+				}
+
+				blockWaitCompleted = true
+
+				updatedCommands, reloadErr := createCommands(execContext.ExecutingFilePath)
+				if reloadErr == nil {
+					commands = updatedCommands
+					execContext.Commands = updatedCommands
+					execContext.NextCmdLineToExec = nextCommandIndex + 1
+					logger.Debug("Program file reloaded after RS232 update")
+				}
+			} else {
+				logger.Debug("[EXECUTOR] Standard block-wait (non-RS232)")
+				motor.RefreshCurrentPosition()
+
+				// Set resume to THIS command before waiting so that a stop
+				// arriving during the wait saves the correct (current) line.
+				execContext.NextLineWhenStopped = nextCommandIndex
+				execContext.WaitExecuteNextCommand()
+
+				// If StopExecution is still false, the wait completed normally.
+				if !execContext.StopExecution {
+					blockWaitCompleted = true
+					logger.Debug("[EXECUTOR] Block-wait completed normally for line", nextCommandIndex)
+				} else {
+					logger.Debug("[EXECUTOR] Block-wait interrupted by stop for line", nextCommandIndex)
+				}
+			}
 		}
 
-		if !execContext.TrialModeActive {
-			saveLastLine(execContext.NextLineWhenStopped)
+		emergencyAbort = emergencyAbort || ((!execContext.TrialModeActive || execContext.RunID != 0) && runDestructivelyAborted())
+		if execContext.StopExecution || emergencyAbort ||
+			(execContext.RunID != 0 && !dt.ExecController.IsCurrent(execContext.RunID)) {
+			if execContext.HasResetted || emergencyAbort {
+				// Reset pressed — always restart from line 0.
+				execContext.NextLineWhenStopped = 0
+				logger.Debug("Reset — next start will be line 0")
+
+			} else if blockWaitCompleted {
+				// Motion command FINISHED before stop was pressed.
+				// Resume at NEXT line so the completed move is not repeated.
+				execContext.NextLineWhenStopped = nextCommandIndex + 1
+				logger.Debug("Stop after completed line", nextCommandIndex,
+					"— resuming at next line", nextCommandIndex+1)
+
+			} else {
+				// Stop arrived DURING execution (motion interrupted or ECS wait).
+				// Resume at SAME line so the move is re-executed fully.
+				execContext.NextLineWhenStopped = nextCommandIndex
+				logger.Debug("Stop during line", nextCommandIndex,
+					"— will re-execute same line on resume")
+			}
+
+			if !execContext.TrialModeActive {
+				saveLastLine(execContext.NextLineWhenStopped)
+			}
+			return nil
 		}
-		return nil
-	}
 
-	// Determine next index.
-	// If a command (M99, loop end) explicitly set NextCmdLineToExec,
-	// honour it as a jump target. Otherwise advance sequentially.
-	nextIdx := execContext.NextCmdLineToExec
-	if nextIdx == previousNextIdx || nextIdx == nextCommandIndex {
-		nextIdx = nextCommandIndex + 1
-		execContext.NextCmdLineToExec = nextIdx
-	}
+		// Determine next index.
+		// If a command (M99, loop end) explicitly set NextCmdLineToExec,
+		// honour it as a jump target. Otherwise advance sequentially.
+		nextIdx := execContext.NextCmdLineToExec
+		if nextIdx == previousNextIdx || nextIdx == nextCommandIndex {
+			nextIdx = nextCommandIndex + 1
+			execContext.NextCmdLineToExec = nextIdx
+		}
 
-	return executeCommands(commands, nextIdx)
+		nextCommandIndex = nextIdx
+	}
 }
 
 func executeCommand(cmd dt.Command, execContext *dt.ExecutionContext, currentCmdIndex int) (bool, error) {
@@ -731,6 +824,9 @@ func executeInLineParamFunction(funcToExec h.Handler, cmd dt.Command, execContex
 	}
 	for _, result := range returnedResults {
 		if result.ShouldExecute {
+			if !execContext.TrialModeActive && runInterrupted() {
+				return nil
+			}
 			paramToExec := funcMap[result.Cmd.Func]
 			if paramToExec != nil {
 				childResults := paramToExec.Handle(result.Cmd, execContext)
@@ -740,6 +836,9 @@ func executeInLineParamFunction(funcToExec h.Handler, cmd dt.Command, execContex
 				}
 				if result.Cmd.ConsiderInBlockExecution == 1 {
 					execContext.WaitExecuteNextCommand()
+					if execContext.StopExecution {
+						return nil // stopped during the single-block wait
+					}
 				}
 				return executeInLineParamFunction(paramToExec, result.Cmd, execContext, childResults)
 			}
@@ -829,7 +928,7 @@ func waitForProgramFileUpdate(filePath string) {
 	deadline := time.Now().Add(timeout)
 
 	for time.Now().Before(deadline) {
-		if execContext.StopExecution {
+		if runInterrupted() {
 			logger.Info("[RS232] Blocking wait aborted due to StopExecution")
 			return
 		}

@@ -11,6 +11,10 @@ type Config struct {
     InputPins     []int
     OutputPins    []int
     OnInputChange func(pin int, state int)
+    // OutputInitialHigh sets every output HIGH when it is first claimed
+    // (false = LOW). Needed for relay boards that switch ON at LOW, so no
+    // relay pulls in while the application starts.
+    OutputInitialHigh bool
 }
 
 type GPIOHandler struct {
@@ -47,7 +51,11 @@ line, err := chip.RequestLine(pin, gpiocdev.AsInput)
     }
 
     for _, pin := range cfg.OutputPins {
-        line, err := chip.RequestLine(pin, gpiocdev.AsOutput(0))
+        initial := 0
+        if cfg.OutputInitialHigh {
+            initial = 1
+        }
+        line, err := chip.RequestLine(pin, gpiocdev.AsOutput(initial))
         if err != nil {
             fmt.Printf("[GPIO] Failed to request output %d: %v\n", pin, err)
             continue
@@ -105,5 +113,40 @@ func (h *GPIOHandler) SetOutput(pin int, state bool) {
     }
     if err := line.SetValue(v); err != nil {
         fmt.Printf("[GPIO] Set output %d failed: %v\n", pin, err)
+    }
+}
+// HasOutput reports whether the output pin was claimed successfully.
+func (h *GPIOHandler) HasOutput(pin int) bool {
+    _, ok := h.outLines[pin]
+    return ok
+}
+
+// ReleaseOutputsSafe turns every output back into an input with a pull
+// resistor that keeps the relay board OFF, then releases all lines.
+// Active-LOW relay boards (ON at LOW) need pullUp=true, active-HIGH boards
+// pullUp=false. A plain release could leave the last output level on the pin.
+func (h *GPIOHandler) ReleaseOutputsSafe(pullUp bool) {
+    bias := gpiocdev.WithPullDown
+    if pullUp {
+        bias = gpiocdev.WithPullUp
+    }
+    for pin, l := range h.outLines {
+        if err := l.Reconfigure(gpiocdev.AsInput, bias); err != nil {
+            fmt.Printf("[GPIO] Output %d: could not set safe input state: %v\n", pin, err)
+        }
+    }
+    h.Close()
+}
+
+// Close releases all claimed lines and the chip.
+func (h *GPIOHandler) Close() {
+    for _, l := range h.inLines {
+        l.Close()
+    }
+    for _, l := range h.outLines {
+        l.Close()
+    }
+    if h.chip != nil {
+        h.chip.Close()
     }
 }

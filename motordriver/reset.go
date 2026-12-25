@@ -190,7 +190,11 @@ func triggerMultiTurnResetAsync(availableDevices []*MasterDevice) error {
 	armStep := func(slavePos int, step int, value uint32, desc string) error {
 		backoff := armRetryInitDelay
 		for i := 0; i < armRetryMax; i++ {
+			if !nativeMasterAccess.enter() {
+				return fmt.Errorf("[MT-ASYNC] %s: master stopping or retired", desc)
+			}
 			rc := int(C.trigger_mt_request_step(C.int(slavePos), C.int(step), C.uint32_t(value)))
+			nativeMasterAccess.leave()
 			if rc == 0 {
 				if i > 0 {
 					logger.Info(fmt.Sprintf("[MT-ASYNC] %s: armed after %d retries", desc, i))
@@ -223,7 +227,11 @@ func triggerMultiTurnResetAsync(availableDevices []*MasterDevice) error {
 	waitForStep := func(slavePos int, step int, desc string) error {
 		deadline := time.Now().Add(stepTimeout)
 		for time.Now().Before(deadline) {
+			if !nativeMasterAccess.enter() {
+				return fmt.Errorf("[MT-ASYNC] %s: master stopping or retired", desc)
+			}
 			state := int(C.get_mt_request_state(C.int(slavePos), C.int(step)))
+			nativeMasterAccess.leave()
 			if state == 1 {
 				logger.Info("[MT-ASYNC]", desc, "— ACK received")
 				return nil

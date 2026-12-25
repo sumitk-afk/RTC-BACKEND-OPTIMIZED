@@ -70,9 +70,20 @@ var waitForDriveStatusUpdate atomic.Bool
 
 func doneDriveStatusUpdate() {
 	if waitForDriveStatusUpdate.Load() {
-		driveStatusUpdated <- true
+		// Bounded: if the waiter already gave up, the status listener must
+		// not hang here (that stopped every status update -> HMI frozen).
+		select {
+		case driveStatusUpdated <- true:
+		case <-time.After(statusReplyTimeout):
+		}
 	}
 }
+
+// statusReplyTimeout bounds every wait between the status listener and its
+// callers. Reset re-creates driveStatusUpdated; a caller waiting on the old
+// channel used to wait forever (action listener stuck -> no command, zero
+// ref or FIN ever finished again).
+const statusReplyTimeout = 3 * time.Second
 
 // isStatusListening is true while the listenDriverStatus goroutine is running.
 // Must be atomic: written by listenDriverStatus goroutine, read by
@@ -122,7 +133,12 @@ func startDriverStatusListener() {
 
 func stopDriveStatusListener() {
 	driverStatus := channels.DriverStatus{Event: "exit"}
-	channels.BroadCastDriveStatusChannel <- driverStatus
+	// Bounded, for the same reason as stopDriverActionListener.
+	select {
+	case channels.BroadCastDriveStatusChannel <- driverStatus:
+	case <-time.After(1 * time.Second):
+		logger.Warn("[RESET] status queue full - exit not queued, continuing")
+	}
 }
 
 // getCurrentDriverStatus returns the current status for the named drive.
@@ -182,7 +198,11 @@ func notifyDriverStatus(event EventType, data string, device *MasterDevice) {
 	// on <-driveStatusUpdated — the listener would never send on that
 	// channel and the caller would stall indefinitely.
 	driverStatus := channels.DriverStatus{DriveName: device.Name, Data: data, Event: string(event)}
-	channels.BroadCastDriveStatusChannel <- driverStatus
+	select {
+	case channels.BroadCastDriveStatusChannel <- driverStatus:
+	case <-time.After(statusReplyTimeout):
+		logger.Warn("[STATUS] status queue full - dropped ", string(event))
+	}
 }
 
 // notifyDriverStatusWithWait callers can call this function if they need to ensure the driver status is updated
@@ -193,10 +213,20 @@ func notifyDriverStatusWithWait(event EventType, data string, device *MasterDevi
 		return
 	}
 	waitForDriveStatusUpdate.Store(true)
+	defer waitForDriveStatusUpdate.Store(false)
+	reply := driveStatusUpdated // the channel of THIS listener, even if Reset replaces it
 	driverStatus := channels.DriverStatus{DriveName: device.Name, Data: data, Event: string(event)}
-	channels.BroadCastDriveStatusChannel <- driverStatus
-	<-driveStatusUpdated
-	waitForDriveStatusUpdate.Store(false)
+	select {
+	case channels.BroadCastDriveStatusChannel <- driverStatus:
+	case <-time.After(statusReplyTimeout):
+		logger.Warn("[STATUS] status queue full - dropped ", string(event))
+		return
+	}
+	select {
+	case <-reply:
+	case <-time.After(statusReplyTimeout):
+		logger.Warn("[STATUS] no confirmation for ", string(event), " - continuing")
+	}
 }
 
 func listenDriverStatus() {

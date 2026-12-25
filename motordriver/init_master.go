@@ -14,10 +14,18 @@ import (
 	settings "EtherCAT/settings"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
-var driverConnectionStatus = "SUCCESS"
+var driverConnectionStatus = "ERROR"
+var driverConnectionMu sync.RWMutex
+
+func setDriverConnectionStatus(status string) {
+	driverConnectionMu.Lock()
+	driverConnectionStatus = status
+	driverConnectionMu.Unlock()
+}
 
 // masterDevices is a slice of POINTERS so that PDO flags set by SetupPDOPosition
 // (e.g. PdoReady, PdoJogReady, OffControlWord …) are visible to every goroutine
@@ -72,9 +80,17 @@ type SlaveOnBus struct {
 // an empty slice means no slaves were detected (link down or all off).
 func ScanBus(master *C.ec_master_t) ([]SlaveOnBus, error) {
 	const maxSlaves = 32
-	buf := make([]C.BusSlaveInfo, maxSlaves)
-
-	count := int(C.scan_bus(master, &buf[0], C.int(maxSlaves)))
+	var state C.ec_master_state_t
+	C.ecrt_master_state(master, &state)
+	limit := int(state.slaves_responding)
+	if limit == 0 {
+		return nil, nil
+	}
+	if limit > maxSlaves {
+		return nil, fmt.Errorf("ScanBus: %d responding slaves exceeds supported maximum %d", limit, maxSlaves)
+	}
+	buf := make([]C.BusSlaveInfo, limit)
+	count := int(C.scan_bus(master, &buf[0], C.int(limit)))
 	if count < 0 {
 		return nil, fmt.Errorf("ScanBus: scan_bus returned error %d", count)
 	}
@@ -106,17 +122,17 @@ func ScanBus(master *C.ec_master_t) ([]SlaveOnBus, error) {
 func ValidateBusConfig(scanned []SlaveOnBus, configured []ethercatDevice.Device) string {
 	var errs []string
 
-	for idx, dev := range configured {
+	for _, dev := range configured {
 		expectedPos := dev.ID
 
-		if expectedPos >= len(scanned) {
+		found, ok := startupSlaveAt(scanned, expectedPos)
+		if !ok {
 			errs = append(errs, fmt.Sprintf(
 				"Axis %s (pos %d): NOT FOUND on bus vendor=0x%08X product=0x%08X",
 				dev.Name, expectedPos, uint32(dev.VendorID), uint32(dev.ProductCode)))
 			continue
 		}
 
-		found := scanned[expectedPos]
 
 		if found.VendorID != uint32(dev.VendorID) || found.ProductCode != uint32(dev.ProductCode) {
 			errs = append(errs, fmt.Sprintf(
@@ -127,35 +143,74 @@ func ValidateBusConfig(scanned []SlaveOnBus, configured []ethercatDevice.Device)
 		} else {
 			logger.Info(fmt.Sprintf(
 				"[BUS-SCAN] Axis %s (pos %d): OK vendor=0x%08X product=0x%08X name=%q",
-				dev.Name, idx, uint32(dev.VendorID), uint32(dev.ProductCode), found.Name))
+				dev.Name, expectedPos, uint32(dev.VendorID), uint32(dev.ProductCode), found.Name))
 		}
 	}
 
-	for i := len(configured); i < len(scanned); i++ {
-		s := scanned[i]
-		logger.Warn(fmt.Sprintf(
-			"[BUS-SCAN] Extra slave pos=%d vendor=0x%08X product=0x%08X name=%q",
-			s.Position, s.VendorID, s.ProductCode, s.Name))
+	for _, slave := range scanned {
+		configuredPosition := false
+		for _, dev := range configured {
+			if dev.ID == slave.Position {
+				configuredPosition = true
+				break
+			}
+		}
+		if !configuredPosition {
+			logger.Warn(fmt.Sprintf("[BUS-SCAN] Extra slave pos=%d vendor=0x%08X product=0x%08X name=%q",
+				slave.Position, slave.VendorID, slave.ProductCode, slave.Name))
+		}
 	}
 
 	return strings.Join(errs, "; ")
 }
 
-// InitMaster initialises all EtherCAT masters and brings up the drives.
-//
-// Sequence (order matters for IgH EtherCAT master correctness):
-//  1. Parse config
-//  2. SetMotorDriver  — HAL: MUST be first so SetupPDOPosition calls the right driver
-//  3. RequestMaster   — kernel module claims the bus
-//  4. configureDriver — SDO parameter writes (mode, gains, limits …)
-//  5. reverseDir / nonReverseDir — SDO polarity write
-//  6. PowerOn — SDO enable
-//  7. SetupPDOPosition — registers domain + PDO entry offsets (still pre-activation)
-//  8. setupDrivers — SDO clamp/declamp decision  ← MUST be before activation
-//  9. StartPDOCyclic — calls ecrt_master_activate(); NO MORE SDO after this point
-//
-// 10. Start listener goroutines
+// InitMaster brings up the shared EtherCAT master. Discovery and mailbox
+// readiness precede writes; PDO feedback must be verified before listeners.
 func InitMaster() error {
+	return initMaster(false)
+}
+
+// InitNativePDOTest runs the usual discovery/mapping with the servo disabled.
+// No listeners are started and the normal connection/admission gate stays closed.
+func InitNativePDOTest() error {
+	return initMaster(true)
+}
+
+// Diagnostic preflight bypasses the normal reset and fastPowerOff YAML
+// sequences: only an explicit Disable Voltage controlword is permitted.
+func prepareNativeTestDrive(dev *MasterDevice) error {
+	sw, err := sdoReadStatusword(dev.Master, dev.Position)
+	if err != nil || !startupStatusKnown(sw) {
+		return fmt.Errorf("native test axis %s status unavailable sw=0x%04X: %v", dev.Name, sw, err)
+	}
+	if sw&0x004F == 0x0008 {
+		logger.Warn(fmt.Sprintf("[PDO-NATIVE] axis=%s faulted sw=0x%04X; no reset attempted", dev.Name, sw))
+		return nil
+	}
+	if err := sdoWriteControlword(dev.Master, dev.Position, 0); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sw, err = sdoReadStatusword(dev.Master, dev.Position)
+		if err == nil && (startupSafeState(sw) || sw&0x004F == 0x0008) {
+			logger.Info(fmt.Sprintf("[PDO-NATIVE] axis=%s preactivation servo-off/fault sw=0x%04X", dev.Name, sw))
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("native test axis %s servo-off feedback timeout sw=0x%04X: %v", dev.Name, sw, err)
+}
+
+func initMaster(nativeTest bool) (initErr error) {
+	pdoCyclicMu.Lock()
+	defer pdoCyclicMu.Unlock()
+	if pdoLifecycle.initAttempted || pdoLifecycle.run != nil || pdoLifecycle.retired {
+		return fmt.Errorf("InitMaster: master initialization already attempted; process restart required")
+	}
+	pdoLifecycle.initAttempted = true
+	setDriverConnectionStatus("ERROR")
+	logger.Info("[STARTUP] phase=DISCOVERY — waiting for all configured drives")
 	// 1. Reload persisted fault history from disk immediately
 	LoadFaultHistory()
 
@@ -171,31 +226,60 @@ func InitMaster() error {
 	if len(devices.Device) == 0 {
 		return fmt.Errorf("InitMaster: no devices configured")
 	}
+	positions := make(map[int]bool)
+	names := make(map[string]bool)
+	configuredSettings := settings.GetAllSettings()
+	for _, dev := range devices.Device {
+		if dev.ID < 0 || dev.ID >= 32 || positions[dev.ID] || dev.Name == "" || names[dev.Name] {
+			return fmt.Errorf("InitMaster: invalid/duplicate axis configuration name=%q position=%d", dev.Name, dev.ID)
+		}
+		positions[dev.ID] = true
+		names[dev.Name] = true
+		if _, ok := configuredSettings[dev.Name]; !ok {
+			return fmt.Errorf("InitMaster: no machine settings for axis %s", dev.Name)
+		}
+	}
 
 	// =================================================================
 	// 3. AUTO-DISCOVERY PHASE (Moved UP!)
 	// Request master and scan the bus BEFORE parsing individual YAMLs
 	// =================================================================
-	master0, reqErr := RequestMaster(devices.Device[0])
+	master0, scanned, reqErr := waitForStartupBus(devices.Device)
 	if reqErr != nil {
-		logger.Error("RequestMaster error:", reqErr)
 		return reqErr
 	}
-	if master0 == nil {
-		return fmt.Errorf("InitMaster: RequestMaster returned nil master")
-	}
-
-	scanned, scanErr := ScanBus(master0)
-	if scanErr != nil {
-		logger.Warn("[BUS-SCAN] Could not scan bus:", scanErr, "— proceeding anyway")
-	} else {
+	// Until StartPDOCyclic succeeds, startup owns the reservation. Thereafter
+	// only the cyclic session may release it, even if PDO becomes inactive.
+	pdoStarted := false
+	defer func() {
+		if initErr == nil {
+			return
+		}
+		logger.Error("[STARTUP] initialization failed: ", initErr)
+		if pdoStarted {
+			for _, dev := range masterDevices {
+				dev.pdoShutdownActive.Store(true)
+			}
+			stopPDOCyclicLocked()
+		} else {
+			pdoLifecycle.retired = true
+			nativeMasterAccess.seal()
+			if nativeMasterAccess.idle() {
+				C.ecrt_release_master(master0)
+				logger.Info("[PDO-LIFECYCLE] startup reservation released")
+			} else {
+				logger.Error("[PDO-LIFECYCLE] startup native access still in flight; master left to process teardown")
+			}
+		}
+	}()
+	{
 		for i, dev := range devices.Device {
 			if dev.DriveType == "auto" || dev.VendorID == 0 {
-				if dev.ID >= len(scanned) {
+				found, ok := startupSlaveAt(scanned, dev.ID)
+				if !ok {
 					return fmt.Errorf("InitMaster: configured Axis %s at position %d but no physical drive found there", dev.Name, dev.ID)
 				}
 
-				found := scanned[dev.ID]
 				logger.Info(fmt.Sprintf("[AUTO-DISCOVER] Axis %s (pos %d): Found hardware Vendor=0x%08X Product=0x%08X", dev.Name, dev.ID, found.VendorID, found.ProductCode))
 
 				// Look up the profile based on the physical hardware
@@ -259,6 +343,9 @@ func InitMaster() error {
 	// Now dev.AddressConfigFile is safely populated with the discovered path.
 	// =================================================================
 	for _, dev := range devices.Device {
+		if dev.RPMConst <= 0 || dev.DriveXRatio <= 0 {
+			return fmt.Errorf("InitMaster: axis %s has invalid motion scaling", dev.Name)
+		}
 		address, parseErr := parser.ParseEthercatAddressConfig(dev.AddressConfigFile)
 		if parseErr != nil {
 			return parseErr
@@ -267,9 +354,7 @@ func InitMaster() error {
 
 		pdoLayout, layoutErr := ParsePDOLayout(dev.AddressConfigFile)
 		if layoutErr != nil {
-			logger.Warn("[PDO-LAYOUT] Could not parse pdo: section for",
-				dev.AddressConfigName, ":", layoutErr,
-				"— will use legacy hardcoded C PDO path")
+			return fmt.Errorf("startup PDO layout %s: %w", dev.Name, layoutErr)
 		} else {
 			if unknowns := ValidatePDOLayout(pdoLayout); len(unknowns) > 0 {
 				for _, u := range unknowns {
@@ -316,68 +401,111 @@ func InitMaster() error {
 		}
 		masterDevices = append(masterDevices, masterDevice)
 
-		configErr := configureDriver(masterDevice)
-		if configErr != nil {
-			driverConnectionStatus = "ERROR"
-			statusnotifier.DriverStatus(i.Name, "0")
-			return configErr
+		// A live, safe PDS state is required before writing targets or mode.
+		// Attempt conditional recovery once; preserve any remaining fault.
+		if nativeTest {
+			if err := prepareNativeTestDrive(masterDevice); err != nil {
+				return err
+			}
+		} else if err := prepareStartupDrive(masterDevice, true); err != nil {
+			return err
+		}
+		if nativeTest {
+			// Do not execute any profile-supplied controlword in the
+			// diagnostic mode. The normal startup configuration is unchanged.
+			if err := startupSDOOperation(masterDevice, "configure", true); err != nil {
+				return err
+			}
+		} else if err := configureDriver(masterDevice); err != nil {
+			return err
+		}
+		// Retain the profile's non-controlword startup I/O/mode steps.
+		// The dedicated startup reset above owns the only automatic reset pulse.
+		sw, err := sdoReadStatusword(master0, i.ID)
+		if err != nil || !startupStatusKnown(sw) {
+			return fmt.Errorf("startup axis %s status after configure unavailable sw=0x%04X: %v", i.Name, sw, err)
+		}
+		if !nativeTest && sw&0x0008 == 0 {
+			if err := startupSDOOperation(masterDevice, "faultReset", true); err != nil {
+				return err
+			}
 		}
 
-		// Absolute mode 4: validate the YAML block and read Pr0.15 / Pr6.88 /
-		// 0x60F2 back (after configure wrote 0x60F2, before PDO activation).
-		// A problem blocks absolute positioning on this axis only.
+		// Verify absolute encoder parameters while the mailbox is available.
+		// Real mismatches still block positioning; communication failures are
+		// retried before a new process attempt is requested.
 		if absMsg := applyAbsoluteEncoderConfig(masterDevice); absMsg != "" {
 			masterDevice.setAbsSetupError(absMsg)
 			logger.Error("[ABS-MODE4] ", i.Name, ": ", absMsg)
+			if strings.Contains(absMsg, "could not be read:") {
+				// If a genuine fault is present, keep the UI alive for recovery
+				// and keep the absolute positioning interlock set.
+				sw, err := sdoReadStatusword(master0, i.ID)
+				if err != nil || sw&0x0008 == 0 {
+					return fmt.Errorf("startup absolute encoder communication %s: %s", i.Name, absMsg)
+				}
+			}
 		}
 
-		drvSettings := settings.GetDriverSettings(masterDevice.Name)
-		if drvSettings.MotorDirection == 1 {
-			nonReverseDir(masterDevice)
-		} else {
-			reverseDir(masterDevice)
+		direction := "reverse"
+		if settings.GetDriverSettings(masterDevice.Name).MotorDirection == 1 {
+			direction = "nonreverse"
 		}
-
-		statusnotifier.DriverStatus(i.Name, "1")
-		time.Sleep(500 * time.Millisecond)
-		PowerOn(masterDevice)
-		time.Sleep(500 * time.Millisecond)
-
-		if pdoErr := SetupPDOPosition(masterDevice); pdoErr != nil {
-			logger.Warn("PDO setup failed for", i.Name, "— will fall back to SDO polling:", pdoErr)
-		} else {
-			logger.Info("PDO setup successful for", i.Name,
-				"PdoJogReady:", masterDevice.PdoJogReady,
-				"PdoPosReady:", masterDevice.PdoPosReady)
+		if err := startupSDOOperation(masterDevice, direction, nativeTest); err != nil {
+			return err
 		}
+		if err := SetupPDOPosition(masterDevice); err != nil {
+			return fmt.Errorf("startup PDO mapping %s: %w", i.Name, err)
+		}
+		if !masterDevice.PdoReady || !masterDevice.PdoRxReady || !masterDevice.PdoStatusReady {
+			return fmt.Errorf("startup PDO mapping incomplete for %s", i.Name)
+		}
+		logger.Info("[STARTUP] phase=PDO_MAPPED axis=", i.Name)
 	}
 
-	setupDrivers(masterDevices)
-
-	// Start PDO cyclic only when ALL configured devices have PDO set up.
-	// Previously checked only masterDevices[0] — on a 2-axis system where
-	// Axis B's PDO setup failed, the cyclic would start anyway and Axis B
-	// would receive all-zero RxPDO writes every tick, causing faults.
-	allPdoReady := len(masterDevices) > 0
+	// Verify shutdown/fault state immediately before activation. The existing
+	// drive-specific standby and clamp handling stay in the cyclic task.
 	for _, dev := range masterDevices {
-		if !dev.PdoReady {
-			allPdoReady = false
-			logger.Warn("[INIT] PDO not ready for device:", dev.Name, "— skipping cyclic start")
-			break
+		if nativeTest {
+			if err := prepareNativeTestDrive(dev); err != nil {
+				return err
+			}
+		} else if err := prepareStartupDrive(dev, false); err != nil {
+			return err
+		}
+		dev.pdoShutdownActive.Store(true)
+	}
+	prepareStartupClampHold(masterDevices)
+	if err := startPDOCyclicModeLocked(masterDevices, nativeTest); err != nil {
+		return fmt.Errorf("startup PDO activation: %w", err)
+	}
+	pdoStarted = true
+	if nativeTest {
+		run := pdoLifecycle.run
+		select {
+		case <-run.nativeReady:
+			logger.Info("[PDO-NATIVE] diagnostic ready: all axes OP with fresh servo-off/fault feedback; motion remains disabled")
+			return nil
+		case err := <-run.nativeFailed:
+			return err
+		case <-time.After(12 * time.Second):
+			return fmt.Errorf("native diagnostic startup feedback timeout")
 		}
 	}
-
-	pdoOK := false
-	if allPdoReady {
-		// ROTARY sheet: at power-on the table stays clamped with servo OFF.
-		prepareStartupClampHold(masterDevices)
-		if startErr := StartPDOCyclic(masterDevices); startErr != nil {
-			logger.Warn("PDO cyclic start failed — falling back to SDO polling:", startErr)
-		} else {
-			pdoOK = true
-			logger.Info("[PDO] Cyclic task running. SDO access is now DISABLED.")
-		}
+	logger.Info("[STARTUP] phase=PDO_WAIT — servo hold until complete feedback")
+	if err := waitStartupPDO(masterDevices, false, 12*time.Second); err != nil {
+		return err
 	}
+	// Preserve deliberate clamped/servo-off startup. Other axes enter the
+	// existing CiA-402 standby state machine only after real PDO feedback.
+	for _, dev := range masterDevices {
+		dev.pdoShutdownActive.Store(startupClampHoldWanted(dev))
+	}
+	if err := waitStartupPDO(masterDevices, true, 12*time.Second); err != nil {
+		return err
+	}
+	pdoOK := true
+	logger.Info("[PDO] Cyclic task running. SDO access is now DISABLED.")
 
 	// InitAposCorrection must be called AFTER StartPDOCyclic so that
 	// dev.PDOPos.Load() returns the first real encoder value from the domain
@@ -390,29 +518,34 @@ func InitMaster() error {
 		}
 	}
 
+	reportAbsoluteEncoderState(masterDevices)
+	// Publish actual startup faults before opening command admission.
+	for _, dev := range masterDevices {
+		sw := uint16(dev.PDOStatus.Load())
+		if sw&0x0008 != 0 {
+			publishDriveFault(dev, int(dev.PDOErr.Load()), sw, "[STARTUP-FAULT]")
+			statusnotifier.DriverStatus(dev.Name, "0")
+		} else {
+			statusnotifier.DriverStatus(dev.Name, "1")
+		}
+	}
+	setDriverConnectionStatus("SUCCESS")
 	initListeners(masterDevices, pdoOK)
 	notifyStartupDriveFaults(masterDevices)
 	if pdoOK {
 		verifyStartupClamp(masterDevices)
 	}
-	reportAbsoluteEncoderState(masterDevices)
 
 	time.Sleep(500 * time.Millisecond)
-	driverConnectionStatus = "SUCCESS"
+	logger.Info("[STARTUP] phase=COMMUNICATION_READY — drive faults/home interlocks remain active")
 	return nil
 }
 
-// ForceReleaseMaster provides a fail-safe way to kill the hardware connection
-// if the cyclic task or PDS shutdown sequence hangs.
+// ForceReleaseMaster is retained for API compatibility. Never deactivate
+// from another goroutine while the PDO worker may be inside IgH. Use the
+// normal shutdown owner; on a timeout the process must exit instead.
 func ForceReleaseMaster() {
-	if len(masterDevices) > 0 {
-		master := masterDevices[0].Master
-		if master != nil {
-			logger.Warn("[FORCE] Emergency deactivation of EtherCAT master...")
-			C.ecrt_master_deactivate(master)
-			C.ecrt_release_master(master)
-		}
-	}
+	ShutdownMasters()
 }
 
 // waitForFaultClearSDO polls 0x6041 (statusword) via SDO until the fault bit
@@ -500,81 +633,6 @@ func waitForReadyToSwitchOnSDO(dev *MasterDevice, timeout time.Duration) bool {
 	return false
 }
 
-// setupDrivers ensures the drive CiA-402 PDS state is safe for ESM transitions.
-// Must be called BEFORE ecrt_master_activate (i.e. before StartPDOCyclic).
-//
-// ROOT CAUSE OF ERROR 80 — Panasonic MINAS A6 "ESM unauthorized request error
-// protection":
-//
-//	Error 80 fires when ecrt_master_activate walks ESM PREOP→SAFEOP→OP while
-//	the drive's CiA-402 PDS is not at a state that permits the OP transition.
-//	Two scenarios trigger it:
-//
-//	Scenario A — Stale fault from previous session:
-//	  A bad shutdown left Error 80 latched in 0x603F. The faultReset SDO
-//	  (CW=0x80) clears the CiA-402 fault bit, but if FastPowerOff (CW=0x0006)
-//	  is sent before the drive has finished processing the fault reset, the
-//	  Shutdown command arrives in a transitional PDS state → ESM activation
-//	  triggers Error 80 again.
-//	  Fix: waitForFaultClearSDO — poll 0x6041 until bit3=0 before issuing
-//	  FastPowerOff.
-//
-//	Scenario B — FastPowerOff not yet confirmed before activation:
-//	  FastPowerOff writes CW=0x0006 (Shutdown), but the old code only slept a
-//	  fixed 500ms and assumed the drive confirmed "Ready To Switch On". If the
-//	  A6 hasn't finished the Shutdown transition when ecrt_master_activate is
-//	  called, the ESM OP transition finds PDS at "Switched On" or worse →
-//	  Error 80.
-//	  Fix: waitForReadyToSwitchOnSDO — poll 0x6041 until sw & 0x6F == 0x21.
-func setupDrivers(devices []*MasterDevice) {
-	for _, dev := range devices {
-		// ── Step 1: Fault reset — clear any stale drive fault ─────────────────
-		//
-		// FIX (Scenario A): after the faultReset SDO sequence, actively wait for
-		// the fault bit (statusword bit 3) to clear before proceeding to
-		// FastPowerOff. The old fixed 200ms sleep was not enough when Error 80
-		// was latched from a previous bad shutdown — the A6 Minas can take up to
-		// ~600ms to fully exit fault state after receiving CW=0x80.
-		if operation, err := GetEtherCATOperation("faultReset", dev.Device.AddressConfigName); err == nil {
-			logger.Info("[SETUP] Issuing pre-activation fault reset to clear any stale drive fault:", dev.Name)
-			for _, step := range operation.Steps {
-				if step.Action == "read" {
-					SDOUpload2(dev.Master, dev.Position, step)
-				} else {
-					SDODownload(dev.Master, dev.Position, step)
-				}
-			}
-			// Actively confirm the fault bit cleared (up to 1 second).
-			// The faultReset YAML already contains a 150ms built-in delay inside
-			// its steps; this poll runs on top of that.
-			if !waitForFaultClearSDO(dev, 1*time.Second) {
-				logger.Warn("[SETUP] Fault did not clear within 1s after faultReset SDO —",
-					"drive may need power cycle:", dev.Name)
-				notifySetupDriveFault(dev)
-			}
-		} else {
-			logger.Warn("[SETUP] No faultReset operation configured — skipping pre-activation fault clear:", err)
-		}
-
-		// ── Step 2: Shutdown — leave PDS at "Ready To Switch On" ──────────────
-		//
-		// FIX (Scenario B): after FastPowerOff (CW=0x0006) poll 0x6041 via SDO
-		// until the drive confirms PDS = "Ready To Switch On" (sw & 0x6F == 0x21).
-		// The old blind time.Sleep(500ms) was the direct cause of intermittent
-		// Error 80 at startup — the A6 occasionally needs more than 500ms to
-		// confirm the Shutdown command, and ecrt_master_activate was called too
-		// early. Polling with a 2s timeout eliminates this race entirely.
-		FastPowerOff(dev)
-		if !waitForReadyToSwitchOnSDO(dev, 2*time.Second) {
-			// Log the failure clearly. Do not abort — the pdoStopCh handler in
-			// the cyclic task also sends CW=0x0006 and will keep trying, but
-			// Error 80 may still occur if the drive is in a stuck state.
-			logger.Error("[SETUP] Drive did not confirm Ready To Switch On before activation —",
-				"Error 80 risk. Check drive hardware and previous fault history:", dev.Name)
-		}
-	}
-}
-
 // initListeners starts all background goroutines.
 // pdoOK tells it whether the PDO cyclic task is running.
 func initListeners(devices []*MasterDevice, pdoOK bool) {
@@ -615,27 +673,35 @@ func initListeners(devices []*MasterDevice, pdoOK bool) {
 //	  ROOT CAUSE FIX: the old code logged a Warn and called StopPDOCyclic()
 //	  immediately when Phase 2 timed out. That is what caused Error 80 to latch
 //	  on every stop/exit — ecrt_release_master fired with PDS=Op Enabled.
-//	  Now we log a hard Error and let StopPDOCyclic's internal pdoStopCh handler
+//	  Now we log a hard Error and let StopPDOCyclic's internal session stop handler
 //	  (which sends CW=0x0006 in a tight 1ms C loop for up to 2s) finish the job
 //	  before ecrt_release_master is called.
 //
 //	Phase 3 — StopPDOCyclic.
 //	  By the time we reach here the drive has either reached a safe PDS state,
-//	  or the pdoStopCh handler has made its best effort. The IgH watchdog
+//	  or the session stop handler has made its best effort. The IgH watchdog
 //	  OP→SAFEOP now fires onto a drive that is at "Ready To Switch On", so no
 //	  Error 80 is raised.
 //
 // NOTE: PDOFaultReset is NOT called here. It would walk the drive BACK to
 // Operation Enabled which is exactly the wrong state to be in before shutdown.
 func ShutdownMasters() {
-	if !IsPDOActive() {
+	pdoCyclicMu.Lock()
+	defer pdoCyclicMu.Unlock()
+	shutdownMastersLocked()
+}
+
+func shutdownMastersLocked() {
+	run := pdoLifecycle.run
+	if run == nil {
 		return
 	}
+	devices := run.devices
 
 	logger.Info("[SHUTDOWN] Starting 3-phase graceful shutdown to prevent Error 80")
 
 	// Phase 1: Halt motion + arm shutdown flag on all devices.
-	for _, dev := range masterDevices {
+	for _, dev := range devices {
 		dev.EnableJogPDO(false)
 		dev.EnablePosPDO(false)
 		dev.desiredTargetVelocity.Store(0)
@@ -653,7 +719,7 @@ func ShutdownMasters() {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		allSafe := true
-		for _, dev := range masterDevices {
+		for _, dev := range devices {
 			sw := uint16(dev.PDOStatus.Load() & 0xFFFF)
 			state := sw & 0x006F
 			// 0x0021 = Ready To Switch On  (target — safe for ESM transitions)
@@ -675,28 +741,28 @@ func ShutdownMasters() {
 	//
 	// Check if ANY drive is STILL at Operation Enabled after Phase 2.
 	// If so, log a hard Error — this is an abnormal condition.
-	// The pdoStopCh handler inside the cyclic goroutine will keep sending
+	// The session stop handler inside the cyclic goroutine will keep sending
 	// CW=0x0006 in a tight 1ms C loop for up to 2 more seconds after receiving
 	// the stop signal, giving each drive another window to reach Ready To Switch On.
 	//
 	// FIX: Previously only checked masterDevices[0] — now checks all devices.
-	for _, dev := range masterDevices {
+	for _, dev := range devices {
 		finalSW := uint16(dev.PDOStatus.Load() & 0xFFFF)
 		if finalSW&0x006F == 0x0027 {
 			logger.Error(fmt.Sprintf(
 				"[SHUTDOWN] Drive %s still at Operation Enabled (sw=0x%04X) after 3s. "+
-					"pdoStopCh handler will attempt a final 2s CW=0x0006 burst before "+
+					"session stop handler will attempt a final 2s CW=0x0006 burst before "+
 					"releasing master. If Error 80 occurs, inspect hardware preventing servo-off.",
 				dev.Name, finalSW))
 		}
 	}
 
 	// Phase 3: Stop cyclic + release master (ecrt_release_master called inside).
-	// StopPDOCyclic signals pdoStopCh. The cyclic goroutine will:
+	// StopPDOCyclic signals the session stop channel. The cyclic goroutine will:
 	//   1. Send CW=0x0006 every 1ms for up to 2 seconds (extended from 500ms fix).
 	//   2. Only exit once PDS reaches Ready To Switch On or deadline expires.
-	//   3. Close pdoCyclicDone, then ecrt_release_master is called below.
-	StopPDOCyclic()
+	//   3. Close the session done channel, then ecrt_release_master is called below.
+	stopPDOCyclicLocked()
 }
 
 // PowerOnMasters powers on all available masters.
@@ -714,6 +780,8 @@ func GetEtherCATOperation(operation string, deviceAddressConfigName string) (eth
 
 // HasDriverConnected returns true when all drivers connected successfully.
 func HasDriverConnected() bool {
+	driverConnectionMu.RLock()
+	defer driverConnectionMu.RUnlock()
 	return driverConnectionStatus == "SUCCESS"
 }
 

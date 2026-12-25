@@ -17,7 +17,7 @@ help: Makefile
 ## c: build EtherCAT C abstraction shared library
 c:
 	gcc -o libethercatinterface.so \
-		-Wall -g -shared -fPIC ethercatinterface.c \
+		-Wall -g -shared -fPIC -pthread ethercatinterface.c \
 		-I$(ETHERLAB_INC) \
 		$(ETHERLAB_LIB)/libethercat.a
 	chmod 755 ./libethercatinterface.so

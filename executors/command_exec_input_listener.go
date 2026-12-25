@@ -4,6 +4,7 @@ import (
 	channels "EtherCAT/channels"
 	dt "EtherCAT/datatypes"
 	logger "EtherCAT/logger"
+	"time"
 )
 
 /*
@@ -49,8 +50,16 @@ func listenCommandExecInput(execContext *dt.ExecutionContext) {
 				execContextToModify.StopExecution = true
 				dt.ExecController.Cancel()
 				channels.NotifyCmdComplete()
+				channels.ReleaseSingleModeWait()
 				driverAction := channels.DriverAction{Action: "STOP_PROGRAM_EXECUTION"}
-				channels.DriverActionChannel <- driverAction
+				// Bounded: during Reset the action listener is stopped. A
+				// blocking send here stalled this listener, then every
+				// WriteCommandExecInput caller - including Reset itself.
+				select {
+				case channels.DriverActionChannel <- driverAction:
+				case <-time.After(1 * time.Second):
+					logger.Warn("[CMD-EXEC-INPUT] action queue busy - STOP_PROGRAM_EXECUTION not queued")
+				}
 
 			case "reset":
 				logger.Trace("reset received — writing line 0 to disk before Reset()")
@@ -70,8 +79,11 @@ func listenCommandExecInput(execContext *dt.ExecutionContext) {
 				clearUserLine() // discard any pending UI line selection
 
 				execContextToModify.HasResetted = true
-				execContextToModify.Reset()
+				// The executing goroutine owns the context. Never clear its stop
+				// flag or reset its line counters while it is still unwinding.
+				execContextToModify.StopExecution = true
 				channels.NotifyCmdComplete()
+				channels.ReleaseSingleModeWait()
 
 			case "waiting_for_ecs":
 				execContextToModify.WaitingForECS = true

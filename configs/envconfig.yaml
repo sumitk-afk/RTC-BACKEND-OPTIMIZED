@@ -20,3 +20,20 @@ tunnel_access: "welcome@123"
 # false = not wired on this machine: the inputs are not read at all.
 # true (or line missing) = buttons used.
 gpio_inputs_enabled: false
+# FIN and ALM to the CNC through Pi GPIO + external relay/opto module
+# (instead of the drive outputs). false = unchanged behaviour.
+# Wiring "Raspberri Pi GP O/p for Interface" 14.12.2026:
+#   GPIO 23 (pin 16) -> IN1 -> K1 -> FINISH
+#   GPIO 24 (pin 18) -> IN2 -> K2 -> ALARM
+#   GPIO 25 (pin 22) -> IN3 -> K3 -> UNCLAMP solenoid
+#   (disconnect the drive's BRK-OFF / SO1 wire from the solenoid)
+# gpio_inputs_enabled must stay false: GPIO 23 is also the program-start input.
+gpio_outputs_enabled: false
+gpio_fin_pin: 23              # BCM GPIO number for FIN (-1 = not used)
+gpio_alm_pin: 24              # BCM GPIO number for ALM (-1 = not used)
+gpio_unclamp_pin: 25          # BCM GPIO number for UNCLAMP (-1 = drive BRK-OFF does it)
+gpio_outputs_active_low: true   # 4-relay opto board: relay ON at LOW
+# Every GPIO relay is a copy of the drive output: FIN pulse, ALM and UNCLAMP
+# switch on the drive AND on the relay at the same moment.
+gpio_alm_follow_drive: false     # ALM relay = same polarity as the drive ALM (alarm-output-on-when-healthy)
+gpio_alm_on_when_healthy: true  # used only if gpio_alm_follow_drive: false (fail-safe: ON while healthy)

@@ -52,8 +52,16 @@ func inputsUsableForWC(wcState int, seenComplete bool, badRun int32) bool {
 // it logs only when validity changes (at most once per second) plus a
 // missed-frame summary every 10 s.
 func (d *MasterDevice) notePDOWorkingCounter(wcState int) bool {
+	now := time.Now().UnixNano()
+	return d.notePDOWorkingCounterAt(wcState, now, now)
+}
+
+// Native-live snapshots carry their own sample time. Do not briefly publish
+// the later Go observation time as fresh feedback before correcting it.
+func (d *MasterDevice) notePDOWorkingCounterAt(wcState int, now, sampleNanos int64) bool {
 	var badRun int32
 	if wcState == wcComplete {
+		d.pdoLastCompleteNanos.Store(sampleNanos)
 		d.pdoWKCSeenComplete.Store(true)
 		d.pdoWKCBadRun.Store(0)
 	} else {
@@ -66,7 +74,6 @@ func (d *MasterDevice) notePDOWorkingCounter(wcState int) bool {
 	was := d.pdoInputsValid.Swap(ok)
 	d.pdoWKCLastState.Store(int32(wcState))
 
-	now := time.Now().UnixNano()
 	if was != ok && d.pdoWKCSeenComplete.Load() &&
 		now-d.pdoWKCLastLogNanos.Load() >= int64(wkcLogInterval) {
 		d.pdoWKCLastLogNanos.Store(now)
@@ -103,9 +110,29 @@ func wcName(s int) string {
 	return fmt.Sprintf("?%d", s)
 }
 
+// freshCompletePDO is intentionally stricter than display-data usability.
+// A complete exchange must have occurred recently; a stale cached status
+// must never satisfy a fault recovery or an external start handshake.
+func freshCompletePDO(d *MasterDevice) bool {
+	if d == nil || !d.pdoWKCSeenComplete.Load() || d.pdoWKCLastState.Load() != wcComplete {
+		return false
+	}
+	limit := 50 * time.Millisecond
+	if nativeLiveActive.Load() {
+		if nativeLiveInhibited.Load() || !d.nativePDOOperational.Load() || !d.pdoInputsValid.Load() {
+			return false
+		}
+		limit = nativeLiveFeedbackMaxAge
+	}
+	last := d.pdoLastCompleteNanos.Load()
+	age := time.Now().UnixNano() - last
+	return last > 0 && age >= 0 && age <= int64(limit)
+}
+
 // inputSampleUsable is used by the I/O listeners: reject samples taken while
 // the exchange is incomplete, and all-zero A6 input words.
 func inputSampleUsable(d *MasterDevice, di int) bool {
+	if nativeLiveActive.Load() && !freshCompletePDO(d) { return false }
 	if d.pdoWKCSeenComplete.Load() && !d.pdoInputsValid.Load() {
 		return false
 	}
