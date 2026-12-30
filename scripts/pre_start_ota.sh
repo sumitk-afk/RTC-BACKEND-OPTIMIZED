@@ -19,7 +19,40 @@ REPLACEABLE=(
   libethercatinterface.so jamun version.txt
 )
 
+# Rotate only before opening the OTA log descriptors. This runs with Jamun
+# stopped, outside the cyclic worker; never truncate a live transaction log.
+rotate_ota_log() {
+  local size archive file name total=0
+  local -a archives=()
+  local LC_ALL=C
+  if [ -f "$LOG" ] && [ ! -L "$LOG" ]; then
+    size="$(stat -c '%s' "$LOG")" || return 1
+    if [ "$size" -ge $((4 * 1024 * 1024)) ]; then
+      archive="$LOG.$(date '+%Y-%m-%d_%H-%M-%S.%N')"
+      [ ! -e "$archive" ] && [ ! -L "$archive" ] || return 1
+      mv -- "$LOG" "$archive" || return 1
+    fi
+  fi
+  for file in "$LOG".*; do
+    [ -f "$file" ] && [ ! -L "$file" ] || continue
+    name="${file##*/}"
+    [[ "$name" =~ ^ota\.log\.[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.[0-9]{9}$ ]] || continue
+    size="$(stat -c '%s' "$file")" || return 1
+    archives+=("$file")
+    total=$((total + size))
+  done
+  # Filenames sort chronologically; remove only this function's own archives.
+  for file in "${archives[@]}"; do
+    [ "${#archives[@]}" -gt 3 ] || [ "$total" -gt $((12 * 1024 * 1024)) ] || break
+    size="$(stat -c '%s' "$file")" || return 1
+    rm -- "$file" || return 1
+    total=$((total - size))
+    archives=("${archives[@]:1}")
+  done
+}
+
 mkdir -p "$ROOT" "$BACKUP_ROOT" "$LOG_DIR"
+rotate_ota_log || printf '%s\n' "[LOG-RETENTION] OTA log rotation failed; continuing startup" >&2
 touch "$LOG"
 chmod 0640 "$LOG"
 exec 3>>"$LOG"
@@ -362,6 +395,13 @@ apply_staged_update() {
 
 log "PRE_START_BEGIN"
 
+# Warning only: storage pressure must not prevent boot of a working controller.
+# The actual installation guard below is separate and never blocks recovery.
+available="$(df -B1 --output=avail "$DST" 2>/dev/null | tail -n1 | tr -d '[:space:]')"
+if [[ "$available" =~ ^[0-9]+$ ]] && [ "$available" -lt $((512 * 1024 * 1024)) ]; then
+  log "STORAGE_LOW available_bytes=$available (preserving backups and machine data)"
+fi
+
 if [ -f "$PENDING_ROLLBACK" ]; then
   write_status RECOVERING "Restoring the previous working version. Do not power off." 25
   rollback="$(cat "$PENDING_ROLLBACK")"
@@ -467,6 +507,38 @@ if [ ! -s "$install_files" ]; then
   exit 0
 fi
 log "OTA_FILES_TO_INSTALL count=$(wc -l < "$install_files")"
+
+# A new installation requires space for its own per-file recovery backup,
+# incoming replacement files, metadata and a free-space reserve. This is a
+# conservative upper bound: staged files already exist, but copies need space.
+# Never gate a rollback or an interrupted installation on this check.
+check_new_install_space() {
+  local list="$1" sha size rel old_size required=$((128 * 1024 * 1024)) free_bytes
+  while IFS=$'\t' read -r sha size rel; do
+    [ -n "$rel" ] || continue
+    [[ "$size" =~ ^[0-9]+$ ]] || return 1
+    required=$((required + size + 8192))
+    if [ -f "$DST/$rel" ]; then
+      old_size="$(stat -Lc '%s' "$DST/$rel")" || return 1
+      required=$((required + old_size + 8192))
+    fi
+  done < "$list"
+  free_bytes="$(df -B1 --output=avail "$DST" | tail -n1 | tr -d '[:space:]')"
+  [[ "$free_bytes" =~ ^[0-9]+$ ]] || return 1
+  log "OTA_STORAGE_CHECK available_bytes=$free_bytes required_bytes=$required"
+  [ "$free_bytes" -ge "$required" ]
+}
+
+if [ "$state" = "ready" ] && [ -z "$backup" ] && ! check_new_install_space "$install_files"; then
+  log "OTA_STORAGE_DEFERRED preserving staged update and current application"
+  # Explicitly clear the install request and lock; the sealed staged package
+  # remains ready for a new operator request after storage is freed.
+  rm -f -- "$INSTALL_REQUESTED" "$LOCK" || exit 1
+  sync "$ROOT"
+  write_status FAILED "Update not installed: insufficient or unavailable free-space information. Existing version preserved; free storage and retry." 0
+  [ -x "$DST/jamun" ] && exit 0
+  exit 1
+fi
 
 backup="$(create_backup_once "$install_files")" || { log "BACKUP_FAILED"; rm -f "$LOCK"; exit 1; }
 write_status BACKUP_VERIFIED "Recovery backup verified. Installing update; do not power off." 65

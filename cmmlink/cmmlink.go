@@ -27,6 +27,7 @@ package cmmlink
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -35,6 +36,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	channels "EtherCAT/channels"
@@ -66,6 +68,7 @@ const (
 	homeStartDelay   = 2 * time.Second
 	jogDeadman       = 30 * time.Second
 	relistenDelay    = 2 * time.Second
+	relistenMaxDelay = 8 * time.Second // only while the local CMM IP is unavailable
 )
 
 var (
@@ -85,12 +88,29 @@ var positionReader = func() (float64, error) {
 // Start runs the CMM listener forever. If the adapter or its IP is missing
 // (unplugged, not yet up at boot), it keeps retrying instead of giving up.
 func Start() {
+	var notice helper.PeripheralRetryNotice
+	backoff := relistenDelay
 	for {
 		ln, err := net.Listen("tcp", listenAddr)
 		if err != nil {
-			logger.Warn("[CMM] listen failed, retrying:", err)
-			time.Sleep(relistenDelay)
+			delay := relistenDelay
+			// A missing local IP commonly persists on installations without
+			// a CMM adapter. Other bind errors retain the original retry delay.
+			if errors.Is(err, syscall.EADDRNOTAVAIL) {
+				delay = backoff
+				backoff = helper.NextPeripheralRetryDelay(backoff, relistenMaxDelay)
+			} else {
+				backoff = relistenDelay
+			}
+			if logFailure, skipped := notice.Failure(time.Now(), err); logFailure {
+				logger.Warn(fmt.Sprintf("[CMM] listen failed, retrying: %v (delay=%s, duplicate logs suppressed=%d)", err, delay, skipped))
+			}
+			time.Sleep(delay)
 			continue
+		}
+		backoff = relistenDelay
+		if recovered, skipped := notice.Reset(); recovered {
+			logger.Info(fmt.Sprintf("[CMM] listener recovered (duplicate logs suppressed=%d)", skipped))
 		}
 		logger.Info("[CMM] listening on", listenAddr)
 		for {
@@ -262,7 +282,7 @@ func handleMove(c *client, f []string, relative bool) {
 	feed := defaultFeed
 	if len(f) == 3 {
 		feed, err = parseFeed(f[2], maxFeed)
-		if err != nil {
+		if err != nil || math.Trunc(feed) != feed {
 			c.send("ERR E12 BAD_FEED")
 			return
 		}
@@ -560,7 +580,7 @@ func splitLines(data []byte, atEOF bool) (int, []byte, error) {
 func parseFeed(s string, limit float64) (float64, error) {
 	s = strings.TrimPrefix(s, "F")
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v <= 0 || v > limit {
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > limit {
 		return 0, fmt.Errorf("bad feed %q", s)
 	}
 	return v, nil

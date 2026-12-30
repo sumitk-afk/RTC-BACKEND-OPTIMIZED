@@ -6,6 +6,7 @@ import (
 	"EtherCAT/configparser"
 	"EtherCAT/logger"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 )
@@ -13,13 +14,86 @@ import (
 // UCAMNotifier UCAM specialized interface definition for status notifiers
 type UCAMNotifier struct{}
 
-// CurrentPosition notify the current position of the motor
-func (ucam UCAMNotifier) CurrentPosition(driveName string, position float64) {
-	message := channels.SocketMessage{Position: fmt.Sprintf("%.3f", position), DriveName: driveName, Event: "destination_position"}
-	select {
-	case channels.BroadCastUIChannel <- message:
-	default:
+// positionUIRefresh is a heartbeat for identical consecutive display readings.
+// Changed readings still use the existing polling cadence (about 50 ms).
+// This is UI telemetry only, not an encoder sample or motion-control timer.
+const positionUIRefresh = 250 * time.Millisecond
+
+// Position cache is per axis: an idle B update must not invalidate A's
+// heartbeat cache. Advance it only after a successful nonblocking send.
+type positionUISent struct {
+	position string
+	at       time.Time
+	rawBits  uint64
+	hasRaw   bool
+}
+
+type positionUIPublisher struct {
+	mu          sync.Mutex
+	lastChannel chan channels.SocketMessage
+	last        map[string]positionUISent
+}
+
+var currentPositionPublisher positionUIPublisher
+
+func (p *positionUIPublisher) tryQueue(ch chan channels.SocketMessage, message channels.SocketMessage, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tryQueueLocked(ch, message, now)
+}
+
+// tryQueueLocked is also used by the raw-value fast path below.
+func (p *positionUIPublisher) tryQueueLocked(ch chan channels.SocketMessage, message channels.SocketMessage, now time.Time) bool {
+	if p.lastChannel == ch {
+		if last, ok := p.last[message.DriveName]; ok &&
+			last.position == message.Position && now.Sub(last.at) < positionUIRefresh {
+			return false
+		}
 	}
+
+	select {
+	case ch <- message:
+		if p.lastChannel != ch || p.last == nil {
+			p.lastChannel = ch
+			p.last = make(map[string]positionUISent)
+		}
+		p.last[message.DriveName] = positionUISent{position: message.Position, at: now}
+		return true
+	default:
+		return false
+	}
+}
+
+// tryQueueValue avoids formatting an unchanged encoder display value every
+// poll. Compare float bits (including signed zero), not an approximation;
+// changed values still follow the existing three-decimal display contract.
+func (p *positionUIPublisher) tryQueueValue(ch chan channels.SocketMessage, drive string, position float64, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	bits := math.Float64bits(position)
+	var formatted string
+	if last, ok := p.last[drive]; p.lastChannel == ch && ok && last.hasRaw && last.rawBits == bits {
+		if now.Sub(last.at) < positionUIRefresh {
+			return false
+		}
+		formatted = last.position
+	} else {
+		formatted = strconv.FormatFloat(position, 'f', 3, 64)
+	}
+	msg := channels.SocketMessage{Position: formatted, DriveName: drive, Event: "destination_position"}
+	if !p.tryQueueLocked(ch, msg, now) {
+		return false
+	}
+	last := p.last[drive]
+	last.rawBits, last.hasRaw = bits, true
+	p.last[drive] = last
+	return true
+}
+
+// CurrentPosition notify the current position of the motor.
+func (ucam UCAMNotifier) CurrentPosition(driveName string, position float64) {
+	currentPositionPublisher.tryQueueValue(channels.BroadCastUIChannel, driveName, position, time.Now())
 }
 
 // DestinationPosition notify the destination position motor should rotate
@@ -63,7 +137,7 @@ func (ucam UCAMNotifier) DriverError(errorCode int) {
 	errString := configparser.GetErrorString(strconv.Itoa(errID))
 	//errId 87 is when hardware emergency activated.
 	if errID == 87 {
-		logger.Trace("hardware emergency activated")
+		logger.Warn("hardware emergency activated")
 		channels.WriteCommandExecInput("stop_prog_exec", "")
 	}
 	// Call the package-level Alarm() (not ucam.Alarm() directly) so the
@@ -84,20 +158,9 @@ func (ucam UCAMNotifier) DriverStatus(driveName, status string) {
 }
 
 func (ucam UCAMNotifier) NotifyIOStatus(ioStat IOStatus) {
-	// j, err := json.Marshal(ioStat)
-	// if err != nil {
-	// 	logger.Error(err)
-	// }
 	ioStatus := channels.IOStatus{ECS: ioStat.ECS, FIN: ioStat.FIN, SOLOP: ioStat.SOLOP, CL: ioStat.CL, DCL: ioStat.DCL, ALMIN: ioStat.ALMIN, ALMOUT: ioStat.ALMOUT, HOME: ioStat.HOME, POT: ioStat.POT, NOT: ioStat.NOT}
-	if !ioStatusWorthSending(ioStat.DriveName, ioStatus) {
-		return
-	}
 	msg := channels.SocketMessage{Event: "io_status", DriveName: ioStat.DriveName, IOStat: ioStatus}
-	// message := channels.SocketMessage{Data: string(j), Event: "io_status"}
-	select {
-	case channels.BroadCastUIChannel <- msg:
-	default:
-	}
+	ioStatusPublisher.tryQueue(channels.BroadCastUIChannel, msg, time.Now())
 }
 
 func (ucam UCAMNotifier) SocketMessage(event string, msg string) {
@@ -136,25 +199,41 @@ func hmiWaitsFor(event string) bool {
 // plus a refresh every ioStatusRefresh so the screen never shows stale data.
 const ioStatusRefresh = 500 * time.Millisecond
 
-var (
-	ioStatusMu   sync.Mutex
-	ioStatusLast = map[string]ioStatusSent{}
-	ioStatusNow  = time.Now
-)
-
 type ioStatusSent struct {
 	st channels.IOStatus
 	at time.Time
 }
 
-func ioStatusWorthSending(drive string, st channels.IOStatus) bool {
-	ioStatusMu.Lock()
-	defer ioStatusMu.Unlock()
-	now := ioStatusNow()
-	last, ok := ioStatusLast[drive]
-	if ok && last.st == st && now.Sub(last.at) < ioStatusRefresh {
+type ioUIPublisher struct {
+	mu          sync.Mutex
+	lastChannel chan channels.SocketMessage
+	last        map[string]ioStatusSent
+}
+
+var ioStatusPublisher ioUIPublisher
+
+// Do not mark an I/O sample delivered until it is actually queued. In
+// particular, if a changed clamp/FIN indication meets a full UI queue, the
+// next poll can retry it immediately rather than waiting 500 ms. This changes
+// only the UI notification; physical I/O and safety logic are untouched.
+func (p *ioUIPublisher) tryQueue(ch chan channels.SocketMessage, msg channels.SocketMessage, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastChannel == ch {
+		if last, ok := p.last[msg.DriveName]; ok &&
+			last.st == msg.IOStat && now.Sub(last.at) < ioStatusRefresh {
+			return false
+		}
+	}
+	select {
+	case ch <- msg:
+		if p.lastChannel != ch || p.last == nil {
+			p.lastChannel = ch
+			p.last = make(map[string]ioStatusSent)
+		}
+		p.last[msg.DriveName] = ioStatusSent{st: msg.IOStat, at: now}
+		return true
+	default:
 		return false
 	}
-	ioStatusLast[drive] = ioStatusSent{st: st, at: now}
-	return true
 }

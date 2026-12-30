@@ -118,6 +118,9 @@ type MasterDevice struct {
 	// running 1ms ticker walks PDS Op Enabled→Ready To Switch On. Only after that
 	// is confirmed does StopPDOCyclic fire — preventing Err88.2.
 	pdoShutdownActive atomic.Bool
+	// An interrupted velocity write may have reached the drive despite
+	// the missing ACK. Do not use that unknown PP speed for a later move.
+	profileVelocityUncertain atomic.Bool
 	PdoVelSdoReady    bool           // true when Profile Velocity SDO request registered
 	PdoVelSdoReq      unsafe.Pointer // Pointer to the ec_sdo_request_t for 0x6081
 
@@ -507,6 +510,10 @@ func (d *MasterDevice) positionForMath() int64 {
 // updateLogicalPosition is called by the PDO cyclic goroutine after every
 // 0x6064 read. Cheap: a few integer operations, no allocation.
 func (d *MasterDevice) updateLogicalPosition(raw int32) {
+    d.updateLogicalPositionWithDiagnostics(raw, nil)
+}
+
+func (d *MasterDevice) updateLogicalPositionWithDiagnostics(raw int32, diagnostics *pdoLiveDiagnostics) {
 	if !d.moduloMode() {
 		return
 	}
@@ -521,15 +528,21 @@ func (d *MasterDevice) updateLogicalPosition(raw int32) {
 			// In Pr0.15 = 4 the power-up position must be inside the
 			// multi-turn window. Outside it means the drive is not really in
 			// mode 4 or Pr6.88 / the electronic gear disagree with the YAML.
-			logger.Warn(fmt.Sprintf("[ABS-MODE4] %s: first 0x6064=%d is outside [0,%d) — check Pr0.15/Pr6.88/electronic gear",
-				d.Name, raw, d.AbsCfg.Modulo()))
+			name, modulo := d.Name, d.AbsCfg.Modulo()
+            diagnostics.emit(func() {
+                logger.Warn(fmt.Sprintf("[ABS-MODE4] %s: first 0x6064=%d is outside [0,%d) — check Pr0.15/Pr6.88/electronic gear",
+                    name, raw, modulo))
+            })
 		}
 	}
 	if wrapped {
 		// Rare event (once per Pr6.88+1 motor revolutions); logging it gives
 		// commissioning proof of where the drive wraps 0x6064.
-		logger.Info(fmt.Sprintf("[ABS-MODE4] %s: position seam crossed raw=%d jump=%d crossings=%d logical=%d",
-			d.Name, raw, d.absTracker.LastJump, d.absTracker.Wraps, logical))
+		name, jump, wraps := d.Name, d.absTracker.LastJump, d.absTracker.Wraps
+        diagnostics.emit(func() {
+            logger.Info(fmt.Sprintf("[ABS-MODE4] %s: position seam crossed raw=%d jump=%d crossings=%d logical=%d",
+                name, raw, jump, wraps, logical))
+        })
 	}
 }
 

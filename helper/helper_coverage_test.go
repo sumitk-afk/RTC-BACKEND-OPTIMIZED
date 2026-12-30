@@ -11,8 +11,10 @@ package helper
 // compiled test binary location.
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ─── getExecPath ──────────────────────────────────────────────────────────
@@ -110,5 +112,53 @@ func TestReadSerialNumber_ReturnsNonEmptyString(t *testing.T) {
 		t.Log("ReadSerialNumber: returned empty string (CPU may not have Serial in /proc/cpuinfo)")
 	} else {
 		t.Logf("ReadSerialNumber: %q", serial)
+	}
+}
+
+func TestPeripheralRetryNotice(t *testing.T) {
+	var notice PeripheralRetryNotice
+	start := time.Unix(1000, 0)
+	missing := errors.New("device missing")
+	check := func(at time.Duration, err error, wantLog bool, wantCount uint64) {
+		t.Helper()
+		logFailure, count := notice.Failure(start.Add(at), err)
+		if logFailure != wantLog || count != wantCount {
+			t.Fatalf("at %s: got (%t, %d), want (%t, %d)", at, logFailure, count, wantLog, wantCount)
+		}
+	}
+	check(0, missing, true, 0)
+	check(time.Second, missing, false, 0)
+	check(29*time.Second, missing, false, 0)
+	check(30*time.Second, missing, true, 2)
+	check(31*time.Second, missing, false, 0)
+	check(32*time.Second, errors.New("permission denied"), true, 1)
+	check(33*time.Second, errors.New("permission denied"), false, 0)
+	if recovered, count := notice.Reset(); !recovered || count != 1 {
+		t.Fatalf("recovery: got (%t, %d), want (true, 1)", recovered, count)
+	}
+	if recovered, count := notice.Reset(); recovered || count != 0 {
+		t.Fatalf("second reset: got (%t, %d), want (false, 0)", recovered, count)
+	}
+	check(34*time.Second, missing, true, 0)
+}
+
+func TestPeripheralRetryDelay(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		initial, max time.Duration
+		want         []time.Duration
+	}{
+		{"CMM", 2*time.Second, 8*time.Second, []time.Duration{2*time.Second, 4*time.Second, 8*time.Second, 8*time.Second}},
+		{"RS232", 500*time.Millisecond, 5*time.Second, []time.Duration{500*time.Millisecond, time.Second, 2*time.Second, 4*time.Second, 5*time.Second, 5*time.Second}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			delay := tt.initial
+			for i, want := range tt.want {
+				if delay != want {
+					t.Fatalf("retry %d: got %s, want %s", i, delay, want)
+				}
+				delay = NextPeripheralRetryDelay(delay, tt.max)
+			}
+		})
 	}
 }

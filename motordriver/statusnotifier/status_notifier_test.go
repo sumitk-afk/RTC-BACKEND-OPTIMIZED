@@ -17,9 +17,13 @@ package statusnotifier
 //   go test -tags unit ./motordriver/statusnotifier/...
 
 import (
-	"time"
-	"EtherCAT/channels"
+	"fmt"
+	"math"
+	"sync"
 	"testing"
+	"time"
+
+	"EtherCAT/channels"
 )
 
 // ─── init() default state ─────────────────────────────────────────────────
@@ -321,21 +325,31 @@ func TestUCAMNotifier_Alarm_SendsAlarmErrorEvent(t *testing.T) {
 
 // ─── UCAMNotifier.DriverError — guard paths ───────────────────────────────────
 
-func TestUCAMNotifier_DriverError_ZeroCode_IsNoOp(t *testing.T) {
+// A zero code must be broadcast explicitly so the UI clears its Drive Error
+// box. Neither zero nor a raw (non-FFxx) code enters the encoded alarm path.
+func TestUCAMNotifier_DriverError_ZeroCode_PublishesClear(t *testing.T) {
 	ch := withBroadcastChannel(t)
 	n := UCAMNotifier{}
-	n.DriverError(0) // errID = 0-65280 < 0 → silent drop
-	if len(ch) != 0 {
-		t.Errorf("DriverError(0): expected no channel message, got %d", len(ch))
+	n.DriverError(0)
+	if len(ch) != 1 {
+		t.Fatalf("DriverError(0): expected exactly one numeric event, got %d", len(ch))
+	}
+	msg := <-ch
+	if msg.Event != "drive_error_code" || msg.Code != 0 || msg.Alarm != "" {
+		t.Fatalf("DriverError(0): unexpected message: %+v", msg)
 	}
 }
 
-func TestUCAMNotifier_DriverError_NonFFxxEncoding_IsNoOp(t *testing.T) {
+func TestUCAMNotifier_DriverError_NonFFxxEncoding_PublishesRawCode(t *testing.T) {
 	ch := withBroadcastChannel(t)
 	n := UCAMNotifier{}
-	n.DriverError(80) // errID = 80-65280 < 0 → drops with warning
-	if len(ch) != 0 {
-		t.Errorf("DriverError(80 non-encoded): expected no message, got %d", len(ch))
+	n.DriverError(80)
+	if len(ch) != 1 {
+		t.Fatalf("DriverError(80): expected exactly one numeric event, got %d", len(ch))
+	}
+	msg := <-ch
+	if msg.Event != "drive_error_code" || msg.Code != 80 || msg.Alarm != "" {
+		t.Fatalf("DriverError(80): unexpected message: %+v", msg)
 	}
 }
 
@@ -583,24 +597,332 @@ func TestDriverError_ValidCode_FiresAlarm(t *testing.T) {
 
 // io_status: only on change, plus a refresh - never ~100/s of identical data.
 func TestIOStatusWorthSending_OnlyChangesAndRefresh(t *testing.T) {
+	var p ioUIPublisher
+	ch := make(chan channels.SocketMessage, 4)
 	now := time.Unix(1000, 0)
-	origNow := ioStatusNow
-	ioStatusNow = func() time.Time { return now }
-	defer func() { ioStatusNow = origNow }()
-	st := channels.IOStatus{CL: true}
-	if !ioStatusWorthSending("TIO", st) {
+	msg := channels.SocketMessage{Event: "io_status", DriveName: "TIO", IOStat: channels.IOStatus{CL: true}}
+	if !p.tryQueue(ch, msg, now) {
 		t.Fatal("first status must be sent")
 	}
 	now = now.Add(10 * time.Millisecond)
-	if ioStatusWorthSending("TIO", st) {
+	if p.tryQueue(ch, msg, now) {
 		t.Fatal("unchanged status 10 ms later must not be sent")
 	}
-	st.DCL = true
-	if !ioStatusWorthSending("TIO", st) {
+	msg.IOStat.DCL = true
+	if !p.tryQueue(ch, msg, now) {
 		t.Fatal("a change must be sent at once")
 	}
 	now = now.Add(ioStatusRefresh)
-	if !ioStatusWorthSending("TIO", st) {
+	if !p.tryQueue(ch, msg, now) {
 		t.Fatal("refresh must be sent after ioStatusRefresh")
+	}
+	if len(ch) != 3 {
+		t.Fatalf("queued %d statuses, want 3", len(ch))
+	}
+}
+
+// TestPositionUIIdleTrafficReduction uses the actual publisher with a
+// deterministic clock. Twenty identical samples at 50 ms intervals should
+// queue four packets, without depending on real timers or hardware.
+func TestPositionUIIdleTrafficReduction(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 20)
+	start := time.Unix(1000, 0)
+	msg := channels.SocketMessage{Event: "destination_position", DriveName: "A", Position: "123.456"}
+	for i := 0; i < 20; i++ {
+		got := p.tryQueue(ch, msg, start.Add(time.Duration(i)*50*time.Millisecond))
+		if want := i%5 == 0; got != want {
+			t.Fatalf("sample %d: queued=%v, want %v", i, got, want)
+		}
+	}
+	if len(ch) != 4 {
+		t.Fatalf("idle packets=%d, want 4", len(ch))
+	}
+	for len(ch) > 0 {
+		if got := <-ch; got != msg {
+			t.Fatalf("payload changed: %+v", got)
+		}
+	}
+}
+
+func TestPositionUIChangedReadingsAreNotThrottled(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 20)
+	start := time.Unix(1000, 0)
+	values := []string{"359.998", "0.000", "0.001", "359.997", "90.123", "90.124", "90.123"}
+	for i, value := range values {
+		msg := channels.SocketMessage{Event: "destination_position", DriveName: "A", Position: value}
+		if !p.tryQueue(ch, msg, start.Add(time.Duration(i)*50*time.Millisecond)) {
+			t.Fatalf("changed sample %d (%s) suppressed", i, value)
+		}
+		if got := <-ch; got != msg {
+			t.Fatalf("payload changed: %+v", got)
+		}
+	}
+}
+
+func TestPositionUIQueueFullRetriesChangeAndHeartbeat(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 1)
+	start := time.Unix(1000, 0)
+	a := channels.SocketMessage{Event: "destination_position", DriveName: "A", Position: "1.000"}
+	b := a
+	b.Position = "2.000"
+	if !p.tryQueue(ch, a, start) {
+		t.Fatal("first sample not queued")
+	}
+	if p.tryQueue(ch, b, start.Add(50*time.Millisecond)) {
+		t.Fatal("queue already full")
+	}
+	<-ch
+	if !p.tryQueue(ch, b, start.Add(100*time.Millisecond)) {
+		t.Fatal("failed change must be retried")
+	}
+	if p.tryQueue(ch, b, start.Add(350*time.Millisecond)) {
+		t.Fatal("heartbeat unexpectedly queued into full channel")
+	}
+	<-ch
+	if !p.tryQueue(ch, b, start.Add(400*time.Millisecond)) {
+		t.Fatal("failed heartbeat must be retried")
+	}
+	if got := <-ch; got != b {
+		t.Fatalf("unexpected retried payload: %+v", got)
+	}
+}
+
+func TestPositionUISeparateAxesAndQueueReplacement(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 5)
+	start := time.Unix(1000, 0)
+	a := channels.SocketMessage{Event: "destination_position", DriveName: "A", Position: "1.000"}
+	b := a
+	b.DriveName = "B"
+	// Each axis publishes its first sample, suppresses its own identical
+	// idle samples, and retains its own 250 ms heartbeat.
+	for i, tc := range []struct {
+		msg channels.SocketMessage
+		ms int
+		want bool
+	}{
+		{a, 0, true}, {b, 10, true},
+		{a, 50, false}, {b, 60, false},
+		{a, 250, true}, {b, 260, true},
+	} {
+		if got := p.tryQueue(ch, tc.msg, start.Add(time.Duration(tc.ms)*time.Millisecond)); got != tc.want {
+			t.Fatalf("sample %d: queued=%v, want %v", i, got, tc.want)
+		}
+		if tc.want {
+			if got := <-ch; got != tc.msg {
+				t.Fatalf("axis payload changed: %+v", got)
+			}
+		}
+	}
+	newCh := make(chan channels.SocketMessage, 2)
+	for _, msg := range []channels.SocketMessage{b, a} {
+		if !p.tryQueue(newCh, msg, start.Add(270*time.Millisecond)) {
+			t.Fatal("first sample for each axis on replacement channel must be sent")
+		}
+		if got := <-newCh; got != msg {
+			t.Fatalf("replacement queue payload changed: %+v", got)
+		}
+	}
+}
+
+func TestPositionUINilQueueDoesNotConsumeFirstSample(t *testing.T) {
+	var p positionUIPublisher
+	start := time.Unix(1000, 0)
+	msg := channels.SocketMessage{Event: "destination_position", DriveName: "A", Position: "1.000"}
+	if p.tryQueue(nil, msg, start) {
+		t.Fatal("nil channel must not queue")
+	}
+	ch := make(chan channels.SocketMessage, 1)
+	if !p.tryQueue(ch, msg, start.Add(50*time.Millisecond)) {
+		t.Fatal("first sample after queue setup must be sent")
+	}
+}
+
+func TestPhase4IPositionChangedAxesNeverThrottled(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 1)
+	now := time.Unix(1000, 0)
+	for i := 0; i < 10; i++ {
+		for _, drive := range []string{"A", "B"} {
+			msg := channels.SocketMessage{Event: "destination_position", DriveName: drive, Position: fmt.Sprintf("%d.000", i)}
+			if !p.tryQueue(ch, msg, now) {
+				t.Fatalf("changed position suppressed: %+v", msg)
+			}
+			if got := <-ch; got != msg {
+				t.Fatalf("payload changed: %+v", got)
+			}
+		}
+		now = now.Add(50 * time.Millisecond)
+	}
+}
+
+func TestPhase4IIOQueueFullRetriesAndChannelReplacement(t *testing.T) {
+	var p ioUIPublisher
+	ch := make(chan channels.SocketMessage, 1)
+	now := time.Unix(1000, 0)
+	a := channels.SocketMessage{Event: "io_status", DriveName: "A", IOStat: channels.IOStatus{CL: true}}
+	b := a
+	b.IOStat.CL = false
+	b.IOStat.DCL = true
+
+	if p.tryQueue(nil, a, now) {
+		t.Fatal("nil queue accepted status")
+	}
+	if !p.tryQueue(ch, a, now) || p.tryQueue(ch, b, now.Add(time.Millisecond)) {
+		t.Fatal("expected first enqueue and subsequent full-queue failure")
+	}
+	<-ch
+	if !p.tryQueue(ch, b, now.Add(2*time.Millisecond)) {
+		t.Fatal("changed status must retry immediately")
+	}
+	if p.tryQueue(ch, b, now.Add(time.Second)) {
+		t.Fatal("heartbeat cannot queue when full")
+	}
+	<-ch
+	if !p.tryQueue(ch, b, now.Add(time.Second+time.Millisecond)) {
+		t.Fatal("failed heartbeat was incorrectly cached")
+	}
+	if got := <-ch; got != b {
+		t.Fatalf("payload changed: %+v", got)
+	}
+	other := b
+	other.DriveName = "B"
+	if !p.tryQueue(ch, other, now.Add(time.Second+2*time.Millisecond)) {
+		t.Fatal("first status for B suppressed")
+	}
+	<-ch
+	if p.tryQueue(ch, b, now.Add(time.Second+3*time.Millisecond)) {
+		t.Fatal("B status invalidated A cache")
+	}
+	newCh := make(chan channels.SocketMessage, 2)
+	for _, msg := range []channels.SocketMessage{b, other} {
+		if !p.tryQueue(newCh, msg, now.Add(time.Second+4*time.Millisecond)) {
+			t.Fatalf("first status for %s on new queue suppressed", msg.DriveName)
+		}
+	}
+}
+
+func TestPhase4IPositionFormattingCompatibility(t *testing.T) {
+	ch := withBroadcastChannel(t)
+	n := UCAMNotifier{}
+	for i, value := range []float64{0, math.Copysign(0, -1), -0.0004, 0.0005, 90.1235, 359.999, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		drive := fmt.Sprintf("FORMAT_TEST_%d", i)
+		n.CurrentPosition(drive, value)
+		select {
+		case got := <-ch:
+			if want := fmt.Sprintf("%.3f", value); got.Position != want || got.Event != "destination_position" || got.DriveName != drive {
+				t.Fatalf("format mismatch for %v: %+v, want %s", value, got, want)
+			}
+		default:
+			t.Fatalf("position %v not queued", value)
+		}
+	}
+}
+
+func TestPhase4IConcurrentPublishers(t *testing.T) {
+	var pos positionUIPublisher
+	var ioPub ioUIPublisher
+	ch := make(chan channels.SocketMessage, 200)
+	var wg sync.WaitGroup
+	now := time.Unix(1000, 0)
+	for _, axis := range []string{"A", "B"} {
+		wg.Add(1)
+		go func(drive string) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				stamp := now.Add(time.Duration(i)*time.Millisecond)
+				pos.tryQueue(ch, channels.SocketMessage{Event: "destination_position", DriveName: drive, Position: fmt.Sprint(i)}, stamp)
+				ioPub.tryQueue(ch, channels.SocketMessage{Event: "io_status", DriveName: drive, IOStat: channels.IOStatus{FIN: i%2 == 0}}, stamp)
+			}
+		}(axis)
+	}
+	wg.Wait()
+	if len(ch) != 200 {
+		t.Fatalf("queued %d changed messages, want 200", len(ch))
+	}
+	counts := make(map[string]int)
+	for len(ch) > 0 {
+		msg := <-ch
+		counts[msg.DriveName+"/"+msg.Event]++
+	}
+	for _, axis := range []string{"A", "B"} {
+		for _, event := range []string{"destination_position", "io_status"} {
+			if got := counts[axis+"/"+event]; got != 50 {
+				t.Fatalf("%s/%s count=%d, want 50", axis, event, got)
+			}
+		}
+	}
+}
+
+func TestPhase4IIdlePositionAllocationsAndHeartbeat(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 2)
+	start := time.Unix(1000, 0)
+	if !p.tryQueueValue(ch, "A", 45.123, start) {
+		t.Fatal("initial sample not queued")
+	}
+	first := <-ch
+	if got := testing.AllocsPerRun(1000, func() {
+		if p.tryQueueValue(ch, "A", 45.123, start.Add(50*time.Millisecond)) {
+			panic("idle sample unexpectedly queued")
+		}
+	}); got != 0 {
+		t.Fatalf("idle poll allocations = %v, want 0", got)
+	}
+	if !p.tryQueueValue(ch, "A", 45.123, start.Add(positionUIRefresh)) {
+		t.Fatal("idle heartbeat suppressed")
+	}
+	if got := <-ch; got != first {
+		t.Fatalf("heartbeat differs from initial payload: %+v", got)
+	}
+	if !p.tryQueueValue(ch, "A", 45.124, start.Add(positionUIRefresh+time.Millisecond)) {
+		t.Fatal("changed raw sample suppressed")
+	}
+	if got := <-ch; got.Position != "45.124" {
+		t.Fatalf("changed value: %+v", got)
+	}
+}
+
+func BenchmarkPhase4IIdlePosition(b *testing.B) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 1)
+	now := time.Unix(1000, 0)
+	p.tryQueueValue(ch, "A", 45.123, now)
+	<-ch
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p.tryQueueValue(ch, "A", 45.123, now.Add(50*time.Millisecond))
+	}
+}
+
+func TestPhase4IRawPositionQueueFullAndRoundedEquality(t *testing.T) {
+	var p positionUIPublisher
+	ch := make(chan channels.SocketMessage, 1)
+	start := time.Unix(1000, 0)
+	if !p.tryQueueValue(ch, "A", 12.3451, start) {
+		t.Fatal("first position not queued")
+	}
+	if p.tryQueueValue(ch, "A", 12.346, start.Add(time.Millisecond)) {
+		t.Fatal("full queue unexpectedly accepted changed reading")
+	}
+	<-ch
+	if !p.tryQueueValue(ch, "A", 12.346, start.Add(2*time.Millisecond)) {
+		t.Fatal("failed position send was incorrectly cached")
+	}
+	if got := <-ch; got.Position != "12.346" {
+		t.Fatalf("retry payload: %+v", got)
+	}
+	if p.tryQueueValue(ch, "A", 12.3461, start.Add(3*time.Millisecond)) {
+		t.Fatal("same three-decimal display should not send before heartbeat")
+	}
+	if !p.tryQueueValue(ch, "A", 12.3461, start.Add(positionUIRefresh+2*time.Millisecond)) {
+		t.Fatal("rounded display heartbeat was suppressed")
+	}
+	if got := <-ch; got.Position != "12.346" {
+		t.Fatalf("heartbeat payload: %+v", got)
 	}
 }

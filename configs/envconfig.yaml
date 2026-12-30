@@ -6,8 +6,9 @@ mode: "release"
 # releases to that channel will kick the software to download the updates
 rel_channel: "v1"
 
-# log_level can be TRACE, DEBUG, INFO
-log_level: "TRACE"
+# INFO for normal operation; use DEBUG or TRACE for detailed troubleshooting
+# (restart Jamun after changing this setting). ERROR is also supported.
+log_level: "INFO"
 
 ui: "v2"
 

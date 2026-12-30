@@ -61,12 +61,20 @@ func TestRPM_ValidFeedrate_DoesNotSetErr(t *testing.T) {
 	}
 }
 
-func TestRPM_ZeroFeedrate_DoesNotSetErr(t *testing.T) {
-	// v = 0 is ≤ 20, so no error expected per current implementation
-	ctx := baseCtx()
-	CommandHandler{}.Handle(baseCmd("F0"), ctx)
-	if ctx.Err != nil {
-		t.Errorf("Err = %v, want nil for F0", ctx.Err)
+func TestPhase4KInvalidProgramFeeds(t *testing.T) {
+	for _, cmd := range []string{"F0", "F-1", "F21", "F1.5", "Fbad", "FNaN", "F", "F99999999999999"} {
+		ctx := baseCtx()
+		CommandHandler{}.Handle(baseCmd(cmd), ctx)
+		if ctx.Err == nil {
+			t.Errorf("%s: expected invalid feed error", cmd)
+		}
+	}
+	for _, cmd := range []string{"F1", "F5", "F010", "F20"} {
+		ctx := baseCtx()
+		CommandHandler{}.Handle(baseCmd(cmd), ctx)
+		if ctx.Err != nil {
+			t.Errorf("%s: unexpected error: %v", cmd, ctx.Err)
+		}
 	}
 }
 

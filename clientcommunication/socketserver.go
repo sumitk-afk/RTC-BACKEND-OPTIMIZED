@@ -30,20 +30,28 @@ type Client struct {
 
 var connectedClients ConnectedClientList
 
-// clientsMu guards connectedClients.Clients. Screens connect and disconnect
-// on socket goroutines while every UI message is sent from its own
-// goroutine. Removing a client shifted the slice in place under a running
-// send, so another screen could be skipped and miss a reply such as
-// reset_done (HMI locked).
+// clientsMu protects publication of the client list. Membership changes
+// allocate a new backing array; published arrays are immutable. UI messages
+// can therefore share a snapshot without copying the list on every broadcast
+// or holding the lock while emitting to a socket.
 var clientsMu sync.RWMutex
 
-// snapshotClients returns a copy that can be ranged over safely.
+// snapshotClients returns a read-only snapshot. Callers must not modify
+// its elements or append to it. All production readers only range over it.
 func snapshotClients() []Client {
 	clientsMu.RLock()
 	defer clientsMu.RUnlock()
-	out := make([]Client, len(connectedClients.Clients))
-	copy(out, connectedClients.Clients)
-	return out
+	return connectedClients.Clients
+}
+
+func addClient(client Client) {
+	clientsMu.Lock()
+	defer clientsMu.Unlock()
+	old := connectedClients.Clients
+	next := make([]Client, len(old)+1)
+	copy(next, old)
+	next[len(old)] = client
+	connectedClients.Clients = next
 }
 
 func init() {
@@ -148,9 +156,7 @@ func socketEventsCreator(server *gosocketio.Server) {
 	server.On(gosocketio.OnConnection, func(c *gosocketio.Channel) {
 		logger.Debug("new client connected, client id:", c.Id())
 		client := Client{Channel: c, ID: c.Id()}
-		clientsMu.Lock()
-		connectedClients.Clients = append(connectedClients.Clients, client)
-		clientsMu.Unlock()
+		addClient(client)
 
 		emitCurrentDriveAlarm(c)
 
@@ -312,7 +318,7 @@ func socketEventsCreator(server *gosocketio.Server) {
 	})
 
 	server.On("reset", func(c *gosocketio.Channel, msg channels.SocketMessage) {
-		logger.Debug("Reset initiated")
+		logger.Info("Reset initiated")
 		// Reset has priority: it does not wait behind queued jog/clamp
 		// commands, discards them and aborts a running clamp/declamp wait.
 		motor.ResetNow(true)
@@ -355,12 +361,12 @@ func socketEventsCreator(server *gosocketio.Server) {
 	})
 
 	server.On("emergency", func(c *gosocketio.Channel, msg channels.SocketMessage) {
-		logger.Debug("emergency activated")
 		// Latch FIRST, synchronously: no motion may start from this instant,
 		// regardless of how the asynchronous stop messages are ordered.
 		channels.TriggerEmergency()
 		// Emergency has priority: handled at once, not behind queued commands.
 		motor.EmergencyNow(msg.DriveName)
+		logger.Warn("emergency activated")
 	})
 
 	server.On("set_program_mode", func(c *gosocketio.Channel, msg channels.SocketMessage) {
@@ -384,7 +390,7 @@ func socketEventsCreator(server *gosocketio.Server) {
 	})
 
 	server.On("resetMultiTurn", func(c *gosocketio.Channel, msg channels.SocketMessage) {
-		logger.Debug("reset multiturn requested by user")
+		logger.Info("reset multiturn requested by user")
 		channels.NotifyMotorDriver("RESET_MULTI_TURN", "", msg.DriveName, 0)
 	})
 
@@ -525,14 +531,19 @@ func uiBradcastMessageListner() {
 
 func removeClient(id string) {
 	clientsMu.Lock()
-	defer clientsMu.Unlock()
 	for i, client := range connectedClients.Clients {
 		if client.ID == id {
-			connectedClients.Clients = append(connectedClients.Clients[:i], connectedClients.Clients[i+1:]...)
+			old := connectedClients.Clients
+			next := make([]Client, len(old)-1)
+			copy(next, old[:i])
+			copy(next[i:], old[i+1:])
+			connectedClients.Clients = next
+			clientsMu.Unlock()
 			logger.Debug("removed disconnected client from collection", id)
-			break
+			return
 		}
 	}
+	clientsMu.Unlock()
 }
 
 func Send(message channels.SocketMessage) {
@@ -556,8 +567,10 @@ func sendAlarm(message channels.SocketMessage) {
 		// In the background: this may wait (bounded) for the executor and
 		// must not hold up the UI messages behind it.
 		go channels.WriteCommandExecInput("stop_prog_exec", "")
+		logger.Warn("send alarm to ui", message.Alarm)
+	} else {
+		logger.Info("send alarm to ui", message.Alarm)
 	}
-	logger.Trace("send alarm to ui", message.Alarm)
 	for _, client := range snapshotClients() {
 		client.Channel.Emit(message.Event, message.Alarm)
 	}

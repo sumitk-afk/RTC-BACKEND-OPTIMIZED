@@ -192,7 +192,7 @@ func moveMotorToDegreeScoped(device *MasterDevice, degreeToRotate float64, stamp
 		if stationaryErr == nil {
 			stationaryResidual := rotaryabs.Abs64(stationaryPlan.ResidualFrom(device.positionForMath()))
 			alreadyAtAbsoluteTarget = stationaryResidual <= int64(positionPulseTolerance)
-			logger.Info("[ABS-FAST-CHECK] destination=", destination,
+			logger.Debug("[ABS-FAST-CHECK] destination=", destination,
 				" goal=", stationaryPlan.Goal,
 				" actual=", device.positionForMath(),
 				" raw=", device.PDOPos.Load(),
@@ -284,7 +284,7 @@ func moveMotorToDegreeScoped(device *MasterDevice, degreeToRotate float64, stamp
 		} else {
 			notifyDriverStatus("destination_position", fmt.Sprintf("%f", destination), device)
 			clearTargetReached(device)
-			logger.Info("[ABS-POS EXEC] executing fixed absolute encoder goal=", absolutePlan.Goal,
+			logger.Debug("[ABS-POS EXEC] executing fixed absolute encoder goal=", absolutePlan.Goal,
 				" mode4=", absolutePlan.Modulo > 0)
 			rotErr = executeAbsolutePlan(device, absolutePlan, "ABS")
 			completedDirection = directionPlan
@@ -299,7 +299,7 @@ func moveMotorToDegreeScoped(device *MasterDevice, degreeToRotate float64, stamp
 		destinationPitch := getPitchError(device.Name, destination)
 		backlashAdjustment := completedDirection.previousBacklash - completedDirection.nextBacklash
 		moveToWithComp := moveToPos + (destinationPitch - startPitch) + backlashAdjustment
-		logger.Info("[POSITION-COMP REL] previousDirection=", driverStatusAfterECS.direction,
+		logger.Debug("[POSITION-COMP REL] previousDirection=", driverStatusAfterECS.direction,
 			" plannedDirection=", completedDirection.direction,
 			" reversed=", completedDirection.reversed,
 			" path=", moveToPos,
@@ -373,13 +373,34 @@ func moveMotorToDegreeScoped(device *MasterDevice, degreeToRotate float64, stamp
 // ----------------------------------------------------------
 
 func stepMode(masterDevice *MasterDevice, valueInDegreeToAdd float64) error {
+	defer channels.StepModeComplete()
+	if math.IsNaN(valueInDegreeToAdd) || math.IsInf(valueInDegreeToAdd, 0) {
+		return fmt.Errorf("invalid step position")
+	}
+	if channels.ResetActive() || channels.EmergencyActive() {
+		return fmt.Errorf("step mode blocked by emergency/reset")
+	}
+	if !motionMu.TryLock() {
+		return fmt.Errorf("step mode: position motion is busy")
+	}
+	defer motionMu.Unlock()
 	logger.Debug("step mode moving to position:", valueInDegreeToAdd)
 
 	driverStatus := getCurrentDriverStatus(masterDevice.Device.Name)
 	if isMotionBlockedByPotNotLimit(driverStatus, planMovementDirection(driverStatus, valueInDegreeToAdd).direction) {
 		logger.Error("pot/not exceeded, exiting from move command")
-		channels.StepModeComplete()
 		return errors.New("pot/not exceeded, exiting from move command")
+	}
+
+	// Only A6 has the verified dynamic 0x6081 mailbox in this baseline.
+	// Use the saved per-axis machine jog feed for step positioning rather
+	// than inheriting a previous program or zero-reference speed.
+	// Other HALs retain their configured profile speed.
+	if isA6FeedDrive(masterDevice) {
+		feed := settings.GetDriverSettings(masterDevice.Name).JogFeed
+		if err := setRpm(masterDevice, feed); err != nil {
+			return fmt.Errorf("step mode: could not set speed: %w", err)
+		}
 	}
 
 	directionPlan := planMovementDirection(driverStatus, valueInDegreeToAdd)
@@ -389,9 +410,7 @@ func stepMode(masterDevice *MasterDevice, valueInDegreeToAdd float64) error {
 	err := doRotate(masterDevice, commandWithCompensation)
 	if err == nil {
 		commitMovementDirection(masterDevice, directionPlan)
-		doneDriverAction()
 	}
-	channels.StepModeComplete()
 	return err
 }
 
@@ -455,7 +474,7 @@ func commitMovementDirection(device *MasterDevice, plan movementDirectionPlan) {
 		fmt.Sprintf("%d", plan.direction),
 		device,
 	)
-	logger.Info("[DIRECTION-COMMIT] drive=", device.Name,
+	logger.Debug("[DIRECTION-COMMIT] drive=", device.Name,
 		" direction=", plan.direction,
 		" reversed=", plan.reversed,
 		" backlash=", plan.nextBacklash)
@@ -535,7 +554,7 @@ func prepareFixedAbsoluteGoal(
 		return rotaryabs.GoalPlan{}, pitchErr, backlash, directionPlan, err
 	}
 
-	logger.Info("[POSITION-COMP ABS] previousDirection=", driverStatus.direction,
+	logger.Debug("[POSITION-COMP ABS] previousDirection=", driverStatus.direction,
 		" plannedDirection=", directionPlan.direction,
 		" reversed=", directionPlan.reversed,
 		" path=", signedPath,
@@ -589,8 +608,8 @@ func RefreshCurrentPosition() {
 
 		degrees, _ := currentPositionFromCounts(counts, dev.Device.DriveXRatio, dev.Name)
 		currentDriverPosition(dev, degrees)
-		logger.Info(fmt.Sprintf("[SYNC] Position refreshed to %.3f° (raw: %d) for drive %s",
-			degrees, rawPulses, dev.Name))
+		logger.Debugf("[SYNC] Position refreshed to %.3f° (raw: %d) for drive %s",
+			degrees, rawPulses, dev.Name)
 	}
 }
 

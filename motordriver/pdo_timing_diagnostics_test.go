@@ -140,3 +140,27 @@ func TestPDORuntimeReporterOptIn(t *testing.T) {
 		})
 	}
 }
+
+func TestPhase4H2NativeLiveReportDue(t *testing.T) {
+	for _, tc := range []struct {
+		name                                         string
+		elapsed                                      time.Duration
+		detailed, ready, reportedReady, abnormal, want bool
+	}{
+		{"before minimum interval", 4999*time.Millisecond, true, true, true, true, false},
+		{"startup", 5*time.Second, false, false, false, false, true},
+		{"first ready interval", 5*time.Second, false, true, false, false, true},
+		{"healthy INFO", 5*time.Second, false, true, true, false, false},
+		{"healthy before boundary", 29999*time.Millisecond, false, true, true, false, false},
+		{"healthy INFO boundary", 30*time.Second, false, true, true, false, true},
+		{"abnormal counters", 5*time.Second, false, true, true, true, true},
+		{"detailed", 5*time.Second, true, true, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nativeLiveReportDue(tc.elapsed, tc.detailed, tc.ready, tc.reportedReady, tc.abnormal)
+			if got != tc.want {
+				t.Fatalf("report due=%t, want %t", got, tc.want)
+			}
+		})
+	}
+}

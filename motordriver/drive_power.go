@@ -237,7 +237,7 @@ func emergencyRampStop(d *MasterDevice) {
 //	  Once the motor is stationary, PDOFaultReset clears any latched fault
 //	  and parks the drive in CiA-402 standby.
 func emergency(masterDevice *MasterDevice) error {
-	logger.Trace("emergency activated ", masterDevice.Name)
+	logger.Warn("emergency activated ", masterDevice.Name)
 
 	if IsPDOActive() {
 		// The CiA-402 Quick Stop itself is issued by the 1 ms cyclic task as

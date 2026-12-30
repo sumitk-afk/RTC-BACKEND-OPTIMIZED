@@ -192,7 +192,7 @@ func calculateAbsoluteGoalPlan(
 		return plan, fmt.Errorf("%s: %w", masterDevice.Name, err)
 	}
 
-	logger.Info("[ABS-POS] drive=", masterDevice.Name,
+	logger.Debug("[ABS-POS] drive=", masterDevice.Name,
 		" mode4=", modulo > 0,
 		" home=", homeRaw,
 		" current=", current,

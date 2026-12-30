@@ -558,15 +558,18 @@ int trigger_profile_vel_request(void *req_ptr, uint32_t value) {
     /* Tell Go to retry if the mailbox is still processing a prior update */
     if (ecrt_sdo_request_state(req) == EC_REQUEST_BUSY) return -16; /* EBUSY */
     EC_WRITE_U32(ecrt_sdo_request_data(req), value);
-    ecrt_sdo_request_write(req);
-    return 0;
+    int rc = ecrt_sdo_request_write(req);
+    if (rc != 0) return rc;
+    /* Observe the newly queued request before Go can see an old SUCCESS. */
+    return ecrt_sdo_request_state(req) == EC_REQUEST_BUSY ? 1 : 0;
 }
 
-/* Returns: 1=success, 0=busy/queued/unused, -1=error, -2=null */
+/* Returns: 1=success, 2=busy, 0=unused, -1=error, -2=null */
 int get_profile_vel_state(void *req_ptr) {
     if (!req_ptr) return -2;
     ec_sdo_request_t *req = (ec_sdo_request_t *)req_ptr;
     ec_request_state_t s = ecrt_sdo_request_state(req);
+    if (s == EC_REQUEST_BUSY)    return  2;
     if (s == EC_REQUEST_SUCCESS) return  1;
     if (s == EC_REQUEST_ERROR)   return -1;
     return 0;
@@ -988,8 +991,15 @@ static void *native_live_loop(void *arg) {
          * is expected, not a producer failure. Existing inhibits, real WKC and
          * fault checks, and the final fresh safe-state verification stay active. */
         if (!stopping && armed &&
-            (start<active.source_ns || start-active.source_ns>PDO_LIVE_LEASE_NS))
+            (start<active.source_ns || start-active.source_ns>PDO_LIVE_LEASE_NS)) {
+            if (!s.inhibit_reason) {
+                s.inhibit_lease_source_ns=active.source_ns;
+                s.inhibit_lease_observed_ns=start;
+                s.inhibit_lease_sequence=active.sequence;
+                s.inhibit_lease_cycle=s.cycles;
+            }
             live_latch(t,&s,4);
+        }
         /* Never replay a command computed before entry to/exit from fault.
          * Any fault while a move command was active permanently inhibits. */
         if (armed && all_good)

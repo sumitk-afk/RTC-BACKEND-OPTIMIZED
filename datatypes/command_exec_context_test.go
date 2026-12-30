@@ -21,6 +21,7 @@ package datatypes
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 )
@@ -474,5 +475,27 @@ func TestWaitExecuteNextCommand_ContinuousMode_ReturnsImmediately(t *testing.T) 
 	case <-done:
 	case <-time.After(100 * time.Millisecond):
 		t.Error("WaitExecuteNextCommand (continuous) blocked for >100ms")
+	}
+}
+
+func TestPhase4KProgramFeed(t *testing.T) {
+	for _, tc := range []struct { input string; want int }{
+		{"1", 1}, {"5", 5}, {"010", 10}, {"20", 20},
+		{"0", 0}, {"-5", 0}, {"21", 0}, {"1.5", 0}, {"NaN", 0},
+		{"", 0}, {"0x10", 0}, {"999999999999999999999", 0},
+	} {
+		got, err := ParseProgramFeed(tc.input)
+		if got != tc.want || (err != nil) != (tc.want == 0) {
+			t.Errorf("feed %q: got %d, err=%v, want %d", tc.input, got, err, tc.want)
+		}
+	}
+}
+
+func TestPhase4KJogFeed(t *testing.T) {
+	for _, v := range []float64{0, 0.1, 5.5, 20} {
+		if !ValidJogFeed(v) { t.Errorf("valid jog feed rejected: %v", v) }
+	}
+	for _, v := range []float64{-1, 20.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if ValidJogFeed(v) { t.Errorf("invalid jog feed accepted: %v", v) }
 	}
 }

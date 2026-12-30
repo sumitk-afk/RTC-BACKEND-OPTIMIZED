@@ -1354,3 +1354,59 @@ func TestPDONativeLiveFeedbackUsesOriginalSampleTime(t *testing.T) {
 		t.Fatal("non-OP native feedback was accepted")
 	}
 }
+
+// Phase 4J.1: diagnostic backpressure must never wait for a log writer.
+func TestPhase4J1DiagnosticsBackpressure(t *testing.T) {
+    d := &pdoLiveDiagnostics{queue: make(chan func(), 1)}
+    ran := 0
+    d.emit(func() { ran++ })
+    d.emit(func() { ran += 100 })
+    if ran != 0 || d.dropped != 1 {
+        t.Fatalf("unexpected producer behavior: ran=%d dropped=%d", ran, d.dropped)
+    }
+    (<-d.queue)()
+    if ran != 1 { t.Fatalf("queued event lost: ran=%d", ran) }
+    var legacy *pdoLiveDiagnostics
+    legacy.emit(func() { ran++ })
+    if ran != 2 { t.Fatal("legacy diagnostic must remain synchronous") }
+}
+
+func TestPhase4J1CommandFreshness(t *testing.T) {
+    source := int64(time.Second)
+    limit := int64(nativeLiveFeedbackMaxAge)
+    for _, tc := range []struct {
+        now, source int64
+        want bool
+    }{
+        {source, source, true},
+        {source + limit, source, true},
+        {source + limit + 1, source, false},
+        {source - 1, source, false},
+        {-1, source, false},
+        {source, 0, false},
+    } {
+        if nativeLiveCommandFresh(tc.now, tc.source) != tc.want {
+            t.Fatalf("now=%d source=%d want=%v", tc.now, tc.source, tc.want)
+        }
+    }
+}
+
+func TestPhase4J1InhibitedMoveNeverCompletesFromCachedFeedback(t *testing.T) {
+    oldActive := nativeLiveActive.Swap(true)
+    oldInhibited := nativeLiveInhibited.Swap(true)
+    oldPDO := pdoActive.Swap(true)
+    defer nativeLiveActive.Store(oldActive)
+    defer nativeLiveInhibited.Store(oldInhibited)
+    defer pdoActive.Store(oldPDO)
+    d := &MasterDevice{PdoPosReady:true, Driver:A6Minas{}}
+    d.PDOStatus.Store(0x0637)
+    for _, pending := range []bool{false, true} {
+        d.ppSetpointPending.Store(pending)
+        if err := hasTargetReached(d); err != errNativeLiveInhibited {
+            t.Fatalf("pending=%v: got %v", pending, err)
+        }
+    }
+    if err := runPositionMove(d, positionMove{}); err != errNativeLiveInhibited {
+        t.Fatalf("inhibited motion admission: %v", err)
+    }
+}

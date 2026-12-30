@@ -97,7 +97,16 @@ func listenSystemReset() {
 	go resetSystemWorker()
 }
 
+func rejectNativeLiveReset() bool {
+    if !nativeLiveTransportInhibited() { return false }
+    channels.TriggerEmergency()
+    statusnotifier.SocketMessage("reset_done", "reset failed")
+    statusnotifier.Alarm(nativeLiveInhibitAlarm)
+    return true
+}
+
 func performSysReset(checkMotorRunning bool) {
+    if rejectNativeLiveReset() { return }
 	if channels.ResetDriverSystem == nil {
 		statusnotifier.SocketMessage("reset_done", "reset failed")
 		statusnotifier.Alarm("Reset worker not initialized")
@@ -187,6 +196,7 @@ func resetSystemWorker() {
 // runSystemReset performs one reset. Its return value reports whether a false
 // worker-stop message was received while duplicate reset requests were drained.
 func runSystemReset() (stopRequested bool) {
+    if rejectNativeLiveReset() { return false }
 	logger.Info("resetting driver system....")
 
 	// Capture hardware limits before stopping listeners or cycling the servo.
@@ -289,7 +299,15 @@ func runSystemReset() (stopRequested bool) {
 	// The operator pressed Reset: stop/reset messages were queued above, the
 	// aborted program has been invalidated (EmergencySeq changed), and the
 	// drive state is being recovered. Motion may be accepted again.
-	channels.ClearEmergency()
+    if rejectNativeLiveReset() {
+        restartResetListeners()
+        return false
+    }
+    channels.ClearEmergency()
+    if rejectNativeLiveReset() {
+        restartResetListeners()
+        return false
+    }
 
 	// A plain fault reset only touches drives with statusword bit 3 set. The
 	// servo cycle also recovers non-faulted drives stuck after jog/quick-stop.
@@ -383,7 +401,8 @@ drained:
 
 	logger.Info("resetting driver completed....")
 	setResetStage("done")
-	if !resetOK || !allOperational {
+    if rejectNativeLiveReset() { return stopRequested }
+    if !resetOK || !allOperational {
 		if allOperational {
 			postResetAlarm = "Drive fault could not be cleared — check alarm code and try again"
 		}

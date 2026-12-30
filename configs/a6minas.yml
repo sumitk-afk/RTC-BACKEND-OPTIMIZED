@@ -10,7 +10,9 @@
 # In case of any delay needs after each step then mention the delay in microseconds.
 
 # Ethercat instruction for
-# Panasonic Minias A6 series drives
+# Panasonic Minias A6 BF-series drives
+# Product code: 0x613c0008  (F/BF model — 17-bit encoder, 1:90 gearbox)
+# Vendor ID:    0x0000066F  (Panasonic)
 
 ethercat:
     - operation:
@@ -36,7 +38,7 @@ ethercat:
           name: "profile velocity"
           address: 0x6081
           subindex: 0x00
-          value: "7000000"
+          value: "1000000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -44,7 +46,7 @@ ethercat:
           name: "profile acceleration"
           address: 0x6083
           subindex: 0x00
-          value: "100000000"
+          value: "10000000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -52,7 +54,26 @@ ethercat:
           name: "profile deceleration"
           address: 0x6084
           subindex: 0x00
-          value: "100000000"
+          value: "10000000"
+          delay: 0
+          isBinary: false
+          dataType: "U32"
+        # Emergency Quick Stop behaviour. 0x605A=6 keeps the drive in
+        # Quick Stop Active after decelerating with 0x6085, so motion cannot
+        # restart until the application performs an explicit RESET.
+        - step:
+          name: "quick stop option code"
+          address: 0x605A
+          subindex: 0x00
+          value: "6"
+          delay: 0
+          isBinary: false
+          dataType: "I16"
+        - step:
+          name: "quick stop deceleration"
+          address: 0x6085
+          subindex: 0x00
+          value: "2000000000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -549,8 +570,8 @@ ethercat:
 #                A6 Minas with 20-bit encoder: 20000
 # ============================================================
 motion:
-  rpm_const: 120000
-  drive_x_ratio: 20000
+  rpm_const: 100000   # 17-bit encoder, gear ratio 1:90 (1333.3334 * 90)
+  drive_x_ratio: 20000 # 17-bit encoder, gear ratio 1:90
   # ----------------------------------------------------------------
   # absolute_encoder: Pr0.15 = 4 "infinite rotation absolute" (rotary table).
   # Remove this whole block to return to the legacy Pr0.15 = 2 behaviour.
@@ -561,9 +582,10 @@ motion:
   #                        If the gearbox changes, change this AND Pr6.88.
   # modulo_counts:         range of 0x6064 in command units
   #                        = (Pr6.88 + 1) x command units per motor revolution
-  #                        = 300 x 144000 = 43200000
+  #                        = 300 x 36000 = 10800000
   #                        Must be a whole multiple of 360 x drive_x_ratio
-  #                        (43200000); startup refuses mode 4 otherwise.
+  #                        (10800000); startup refuses mode 4 otherwise.
+  #                        If drive_x_ratio changes, change this too.
   # positioning_option:    expected 0x60F2. 2 = relative moves are measured
   #                        from the position actual value (0x6064). The
   #                        configure: block above writes it.

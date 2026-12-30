@@ -69,6 +69,7 @@ import "C"
 import (
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
+	"EtherCAT/motordriver/statusnotifier"
 	"errors"
 	"fmt"
 	"os"
@@ -511,9 +512,9 @@ func PDOUpdateDigitalOutputBits(dev *MasterDevice, bits uint32, set bool) uint32
 
 		if dev.desiredDigOutVal.CompareAndSwap(oldValue, newValue) {
 			dev.desiredDigOutMask.Store(0xFFFFFFFF)
-			logger.Info(fmt.Sprintf(
+			logger.Debugf(
 				"[PDO-DIGOUT-RMW] drive=%s bits=0x%08X set=%t old=0x%08X new=0x%08X mask=0xFFFFFFFF",
-				dev.Name, bits, set, oldValue, newValue))
+				dev.Name, bits, set, oldValue, newValue)
 			return newValue
 		}
 	}
@@ -598,7 +599,23 @@ func pdoFeedbackLayout(d *MasterDevice) C.PdoFeedbackLayout {
 
 // Each tick starts with an empty write list. A list (not a complete
 // replacement image) preserves untouched optional PDOs and PP write order.
+// Native-live diagnostics are best-effort, never block command production.
+// A single bounded queue belongs to one observer; only that observer writes it.
+type pdoLiveDiagnostics struct {
+    queue chan func()
+    dropped uint64
+}
+
+func (d *pdoLiveDiagnostics) emit(fn func()) {
+    if d == nil { fn(); return } // preserve legacy log behavior
+    select {
+    case d.queue <- fn:
+    default: d.dropped++
+    }
+}
+
 type pdoOutputWriter struct {
+    diagnostics *pdoLiveDiagnostics
 	pd      *C.uint8_t
 	batched bool
 	frame   C.PdoCommandFrame
@@ -699,12 +716,12 @@ func buildPDOOutputs(d *MasterDevice, status uint16, latchCounter *int, output *
 		if now-last > int64(500*time.Millisecond) {
 			d.PDODebugLog.Store(now)
 			shouldJogLog = true
-			logger.Info(fmt.Sprintf(
-				"[PDO-DBG] %s status=0x%04X opEnabled=%v cw=0x%04X vel=%d pos=%d",
-				d.Name, status, opEnabled,
-				uint16(d.desiredControlWord.Load()&0xFFFF),
-				d.desiredTargetVelocity.Load(),
-				d.PDOPos.Load()))
+			name, enabled := d.Name, opEnabled
+            cmd, vel, pos := uint16(d.desiredControlWord.Load()&0xFFFF), d.desiredTargetVelocity.Load(), d.PDOPos.Load()
+            output.diagnostics.emit(func() {
+                logger.Info(fmt.Sprintf("[PDO-DBG] %s status=0x%04X opEnabled=%v cw=0x%04X vel=%d pos=%d",
+                    name, status, enabled, cmd, vel, pos))
+            })
 		}
 	}
 
@@ -750,16 +767,15 @@ func buildPDOOutputs(d *MasterDevice, status uint16, latchCounter *int, output *
 				if op2 == 0 {
 					op2 = 3
 				}
-				activeModeStr := "n/a"
-				if d.PdoOpModeDisplayReady {
-					activeModeStr = fmt.Sprintf("%d", d.PDOOpModeDisplay.Load())
-				}
-				logger.Info(fmt.Sprintf(
-					"[PDO-JOG] %s actualCW=0x%04X cmdMode=%d activeMode=%s vel=%d pos=%d driver=%T",
-					d.Name, cwJog, op2, activeModeStr,
-					d.desiredTargetVelocity.Load(),
-					d.PDOPos.Load(),
-					d.Driver))
+                name, driver := d.Name, d.Driver
+                modeReady, mode := d.PdoOpModeDisplayReady, d.PDOOpModeDisplay.Load()
+                vel, pos := d.desiredTargetVelocity.Load(), d.PDOPos.Load()
+                output.diagnostics.emit(func() {
+                    activeModeStr := "n/a"
+                    if modeReady { activeModeStr = fmt.Sprintf("%d", mode) }
+                    logger.Info(fmt.Sprintf("[PDO-JOG] %s actualCW=0x%04X cmdMode=%d activeMode=%s vel=%d pos=%d driver=%T",
+                        name, cwJog, op2, activeModeStr, vel, pos, driver))
+                })
 			}
 
 			output.writeU16(d.OffControlWord, C.uint16_t(cwJog))
@@ -1179,21 +1195,38 @@ const (
     nativeLiveSDOMTTrigger = 3
 )
 
+const nativeLiveInhibitAlarm = "PDO transport inhibited — restart application required; motion remains blocked"
+
+var errNativeLiveInhibited = errors.New(nativeLiveInhibitAlarm)
+
+func nativeLiveTransportInhibited() bool {
+    return nativeLiveActive.Load() && nativeLiveInhibited.Load()
+}
+
+func nativeLiveCommandFresh(now, source int64) bool {
+    return source > 0 && now >= source && now-source <= int64(nativeLiveFeedbackMaxAge)
+}
+
 func nativeLiveFail(test *C.PdoNativeTest, d *MasterDevice, reason string) {
     // Set the C latch first; no previously queued command may resume.
     C.pdo_native_live_inhibit(test)
-    if nativeLiveInhibited.CompareAndSwap(false,true) {
+    first := nativeLiveInhibited.CompareAndSwap(false,true)
+    if first {
         channels.TriggerEmergency()
         d.EnableJogPDO(false)
         d.EnablePosPDO(false)
         d.desiredTargetVelocity.Store(0)
         d.ppSetpointPending.Store(false)
-        logger.Error("[PDO-NATIVE-LIVE] inhibited: ",reason,"; restart required; never auto-resume motion")
     }
     d.pdoInputsValid.Store(false)
     d.pdoWKCLastState.Store(wcZero)
     d.pdoLastCompleteNanos.Store(0)
     d.nativePDOOperational.Store(false)
+    if first {
+        // The C latch and invalidation precede any potentially slow reporting.
+        statusnotifier.Alarm(nativeLiveInhibitAlarm)
+        logger.Error("[PDO-NATIVE-LIVE] inhibited: ",reason,"; restart required; never auto-resume motion")
+    }
 }
 
 // An SDO request is a value-only mailbox message; no Go goroutine ever
@@ -1246,6 +1279,17 @@ func nativeLiveWriteSDO(d *MasterDevice, kind uint32, value uint32) error {
     return errors.New("native-live mailbox timed out")
 }
 
+// nativeLiveReportDue controls diagnostic emission only. The native bus cadence,
+// stale-feedback checks and motion admission never depend on this interval.
+// Preserve 5-second startup/detailed/abnormal reports, then use 30-second
+// healthy summaries at INFO. Final shutdown reports bypass this policy.
+func nativeLiveReportDue(elapsed time.Duration, detailed, ready, reportedReady, abnormal bool) bool {
+	if elapsed < 5*time.Second {
+		return false
+	}
+	return detailed || !ready || !reportedReady || abnormal || elapsed >= 30*time.Second
+}
+
 // Only the native thread owns live process data. The producer advances
 // the existing PP latch counter once per consumed command, not once per
 // scheduler wake. No queue of old commands can accumulate.
@@ -1253,24 +1297,55 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
     d := run.devices[0]
     ticker := time.NewTicker(500*time.Microsecond)
     defer ticker.Stop()
+    diagnostics := &pdoLiveDiagnostics{queue: make(chan func(), 64)}
+    logsDone := make(chan struct{})
+    go func() {
+        defer close(logsDone)
+        for fn := range diagnostics.queue { fn() }
+    }()
+    logsClosed := false
+    closeLogs := func() {
+        if !logsClosed {
+            close(diagnostics.queue)
+            logsClosed = true
+        }
+    }
+    defer closeLogs()
     var current, previous C.PdoNativeTestStats
     var pending C.PdoNativeLiveBatch
     var sequence, lastCycle uint64
     var pendingValid, started, ready bool
     var latch int
     // Observer counters describe Go/C handover, not missed bus exchanges.
-    // Collect locally and emit only with the existing five-second summary.
+    // Collect locally and emit with the rate-controlled diagnostic summary.
+    // Keep complete interval counts, not sampled/dropped measurements.
+    reportedReady := false
     var snapshotBusy, staleSnapshots, ackWaitPolls, submitBusy uint64
     var maxFeedbackAge, maxAckWait time.Duration
+    var maxLoopGap, maxFeedbackWork, maxBuild, maxSubmitAge time.Duration
+    var lastLoop time.Time
     var submittedAt time.Time
     lastProgress, lastReport := time.Now(), time.Now()
     report := func(final bool) {
-        a,b := current.axes[0],previous.axes[0]
-        logger.Info(fmt.Sprintf("[PDO-NATIVE-LIVE] final=%v cycles=%d total=%d complete=%d incomplete=%d zero=%d skipped=%d late=%d overrun=%d max_interval_us=%.1f consumed=%d inhibit=%d reason=%d sw=0x%04X",
-            final,uint64(current.cycles-previous.cycles),uint64(current.cycles),uint64(a.complete-b.complete),uint64(a.incomplete-b.incomplete),uint64(a.zero-b.zero),uint64(current.skipped-previous.skipped),uint64(current.late-previous.late),uint64(current.overrun-previous.overrun),float64(current.interval_max_ns)/1000,uint64(current.applied_sequence),int(current.inhibited),int(current.inhibit_reason),uint16(a.feedback.status)))
-        logger.Info(fmt.Sprintf("[PDO-NATIVE-HANDOVER] final=%v submitted=%d consumed=%d snapshot_busy=%d stale_snapshot_polls=%d ack_wait_polls=%d submit_busy=%d lifetime_feedback_age_max_us=%.1f lifetime_consumption_wait_max_us=%.1f",
-            final,sequence,uint64(current.applied_sequence),snapshotBusy,staleSnapshots,ackWaitPolls,submitBusy,
-            float64(maxFeedbackAge)/float64(time.Microsecond),float64(maxAckWait)/float64(time.Microsecond)))
+        {
+            current, previous := current, previous
+            sequence, snapshotBusy, staleSnapshots, ackWaitPolls, submitBusy := sequence, snapshotBusy, staleSnapshots, ackWaitPolls, submitBusy
+            maxFeedbackAge, maxAckWait := maxFeedbackAge, maxAckWait
+            maxLoopGap, maxFeedbackWork, maxBuild, maxSubmitAge := maxLoopGap, maxFeedbackWork, maxBuild, maxSubmitAge
+            dropped := diagnostics.dropped
+            logged := func() {
+                a,b := current.axes[0],previous.axes[0]
+                logger.Info(fmt.Sprintf("[PDO-NATIVE-LIVE] final=%v cycles=%d total=%d complete=%d incomplete=%d zero=%d skipped=%d late=%d overrun=%d max_interval_us=%.1f consumed=%d inhibit=%d reason=%d sw=0x%04X",
+                    final,uint64(current.cycles-previous.cycles),uint64(current.cycles),uint64(a.complete-b.complete),uint64(a.incomplete-b.incomplete),uint64(a.zero-b.zero),uint64(current.skipped-previous.skipped),uint64(current.late-previous.late),uint64(current.overrun-previous.overrun),float64(current.interval_max_ns)/1000,uint64(current.applied_sequence),int(current.inhibited),int(current.inhibit_reason),uint16(a.feedback.status)))
+                logger.Info(fmt.Sprintf("[PDO-NATIVE-HANDOVER] final=%v submitted=%d consumed=%d snapshot_busy=%d stale_snapshot_polls=%d ack_wait_polls=%d submit_busy=%d lifetime_feedback_age_max_us=%.1f lifetime_consumption_wait_max_us=%.1f",
+                    final,sequence,uint64(current.applied_sequence),snapshotBusy,staleSnapshots,ackWaitPolls,submitBusy,
+                    float64(maxFeedbackAge)/float64(time.Microsecond),float64(maxAckWait)/float64(time.Microsecond)))
+                logger.Info(fmt.Sprintf("[PDO-NATIVE-PRODUCER] final=%v max_loop_gap_us=%.1f max_feedback_work_us=%.1f max_build_us=%.1f max_submit_age_us=%.1f diagnostics_dropped=%d lease_source_ns=%d lease_observed_ns=%d lease_sequence=%d lease_cycle=%d",
+                    final,float64(maxLoopGap)/1000,float64(maxFeedbackWork)/1000,float64(maxBuild)/1000,float64(maxSubmitAge)/1000,dropped,
+                    uint64(current.inhibit_lease_source_ns),uint64(current.inhibit_lease_observed_ns),uint64(current.inhibit_lease_sequence),uint64(current.inhibit_lease_cycle)))
+            }
+            if final { logged() } else { diagnostics.emit(logged) }
+        }
         snapshotBusy,staleSnapshots,ackWaitPolls,submitBusy=0,0,0,0
         previous=current
         lastReport=time.Now()
@@ -1284,6 +1359,13 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
         if rc:=C.pdo_native_test_join(test); rc!=0 {
             logger.Error("[PDO-NATIVE-LIVE] join failed; master release forbidden, errno=",int(rc))
             return
+        }
+        // Native worker has stopped. Give queued diagnostic messages a bounded
+        // chance to finish before the final report; never wait while cycling.
+        closeLogs()
+        select {
+        case <-logsDone:
+        case <-time.After(100*time.Millisecond):
         }
         if C.pdo_native_test_snapshot(test,&current)==0 {
             report(true)
@@ -1310,16 +1392,34 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
             finish(true); return
         case <-ticker.C:
         }
+        loopAt := time.Now()
+        if !lastLoop.IsZero() && loopAt.Sub(lastLoop)>maxLoopGap { maxLoopGap=loopAt.Sub(lastLoop) }
+        lastLoop=loopAt
         if C.pdo_native_test_finished(test)!=0 { finish(false); return }
         if C.pdo_native_test_snapshot(test,&current)!=0 {
             snapshotBusy++
             if started && time.Since(lastProgress)>nativeLiveProducerTimeout { nativeLiveFail(test,d,"feedback snapshots stalled") }
             continue
         }
-        if current.inhibited!=0 {
-            nativeLiveFail(test,d,fmt.Sprintf("C interlock reason=%d",int(current.inhibit_reason)))
+        if current.inhibited!=0 && !nativeLiveInhibited.Load() {
+            nativeLiveFail(test,d,fmt.Sprintf("C interlock reason=%d lease_source_ns=%d lease_observed_ns=%d lease_sequence=%d lease_cycle=%d max_loop_gap_us=%.1f",
+                int(current.inhibit_reason),uint64(current.inhibit_lease_source_ns),uint64(current.inhibit_lease_observed_ns),
+                uint64(current.inhibit_lease_sequence),uint64(current.inhibit_lease_cycle),float64(maxLoopGap)/1000))
         }
-        if time.Since(lastReport)>=5*time.Second { report(false) }
+        // Retain the startup window and the first ready window at five
+        // seconds. Abnormal bus/feedback counters are also reported at the
+        // original cadence; immediate inhibit/error paths above are unchanged.
+        if elapsed := time.Since(lastReport); elapsed >= 5*time.Second {
+            a, b := current.axes[0], previous.axes[0]
+            abnormal := current.inhibited != 0 || a.incomplete != b.incomplete ||
+                a.zero != b.zero || current.skipped != previous.skipped ||
+                current.late != previous.late || current.overrun != previous.overrun ||
+                staleSnapshots != 0
+            if nativeLiveReportDue(elapsed, logger.DebugEnabled(), ready, reportedReady, abnormal) {
+                report(false)
+                reportedReady = ready
+            }
+        }
         // A latched inhibit prevents motion/feedback publication, but the
         // physical bus worker may still be cycling. Observe its heartbeat
         // independently, using only a fresh snapshot and a changed cycle ID.
@@ -1340,6 +1440,7 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
             if !nativeLiveInhibited.Load() && started && time.Since(lastProgress)>nativeLiveProducerTimeout { nativeLiveFail(test,d,"native feedback expired") }
             continue
         }
+        feedbackAt := time.Now()
         a := current.axes[0]
         if uint64(current.cycles)!=lastCycle {
             lastCycle=uint64(current.cycles)
@@ -1353,7 +1454,7 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
                 status:=uint16(a.feedback.status)
                 d.PDOStatus.Store(uint32(status))
                 d.PDOPos.Store(int32(a.feedback.position))
-                d.updateLogicalPosition(int32(a.feedback.position))
+                d.updateLogicalPositionWithDiagnostics(int32(a.feedback.position), diagnostics)
                 d.PDODI.Store(uint32(a.feedback.digital_inputs))
                 d.PDOOpModeDisplay.Store(int32(a.feedback.mode))
                 if status&8!=0 { d.PDOErr.Store(uint32(a.feedback.error_code)) } else { d.PDOErr.Store(0) }
@@ -1371,6 +1472,7 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
                 continue
             }
         }
+        if work:=time.Since(feedbackAt); work>maxFeedbackWork { maxFeedbackWork=work }
         if nativeLiveInhibited.Load() { continue }
         if !ready && current.ready!=0 { ready=true; close(run.nativeReady) }
         if !ready || current.ready==0 { continue }
@@ -1389,8 +1491,10 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
             pending.source_ns=current.sample_ns
             pending.source_status[0]=a.feedback.status
             moving:=d.IsJogEnabled() || d.IsPosEnabled()
-            output:=pdoOutputWriter{batched:true,frameOnly:true}
+            output:=pdoOutputWriter{batched:true,frameOnly:true,diagnostics:diagnostics}
+            buildAt:=time.Now()
             buildPDOOutputs(d,uint16(a.feedback.status),&latch,&output)
+            if work:=time.Since(buildAt); work>maxBuild { maxBuild=work }
             if output.overflow || output.frame.count==0 { nativeLiveFail(test,d,"invalid or overflowing command frame"); continue }
             if moving || d.IsJogEnabled() || d.IsPosEnabled() { pending.moving_mask=1 }
             pending.frames[0]=output.frame
@@ -1398,20 +1502,29 @@ func observeNativePDOLive(test *C.PdoNativeTest, run *pdoRun) {
         }
         // If a command cannot be handed over promptly, never regenerate
         // its timestamp or silently skip its PP handshake.
-        if now-int64(pending.source_ns)>int64(nativeLiveFeedbackMaxAge) {
-            nativeLiveFail(test,d,"command expired before handover"); continue
-        }
         // A newly latched emergency must not publish a queued move. The
         // normal latch recovery is unchanged when no command was queued.
         if channels.EmergencyActive() && pending.moving_mask!=0 {
             // Replace the not-yet-submitted command with the emergency
             // output on the very same sequence.
-            output:=pdoOutputWriter{batched:true,frameOnly:true}
+            output:=pdoOutputWriter{batched:true,frameOnly:true,diagnostics:diagnostics}
+            buildAt:=time.Now()
             buildPDOOutputs(d,uint16(a.feedback.status),&latch,&output)
+            if work:=time.Since(buildAt); work>maxBuild { maxBuild=work }
             if output.overflow || output.frame.count==0 { nativeLiveFail(test,d,"invalid emergency frame"); continue }
             pending.frames[0]=output.frame
             pending.source_status[0]=a.feedback.status
             pending.moving_mask=0
+        }
+        // Re-read monotonic time AFTER output construction, including emergency
+        // replacement. Never refresh an old command's original sample timestamp.
+        submitNow:=int64(C.pdo3b_monotonic_ns())
+        source:=int64(pending.source_ns)
+        if source>0 && submitNow>=source {
+            if age:=time.Duration(submitNow-source); age>maxSubmitAge { maxSubmitAge=age }
+        }
+        if !nativeLiveCommandFresh(submitNow,source) {
+            nativeLiveFail(test,d,"command expired before handover"); continue
         }
         rc:=int(C.pdo_native_live_submit(test,pending))
         if rc==int(syscall.EBUSY) { submitBusy++; continue }

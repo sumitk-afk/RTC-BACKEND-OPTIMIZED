@@ -104,7 +104,7 @@ func hasDeclamped(masterDevice *MasterDevice, envSettings settings.DriverSetting
 	beginSequence(masterDevice)
 
 	if envSettings.ClampDeclamp == 0 {
-		logger.Info("[BRAKE-SEQ] phase=DECLAMP_BYPASS drive=", masterDevice.Name)
+		logger.Debug("[BRAKE-SEQ] phase=DECLAMP_BYPASS drive=", masterDevice.Name)
 		return true, nil
 	}
 
@@ -164,7 +164,7 @@ func hasClamped(masterDevice *MasterDevice, envSettings settings.DriverSettings)
 	beginSequence(masterDevice)
 
 	if envSettings.ClampDeclamp == 0 {
-		logger.Info("[BRAKE-SEQ] phase=CLAMP_BYPASS drive=", masterDevice.Name)
+		logger.Debug("[BRAKE-SEQ] phase=CLAMP_BYPASS drive=", masterDevice.Name)
 		return false, nil
 	}
 

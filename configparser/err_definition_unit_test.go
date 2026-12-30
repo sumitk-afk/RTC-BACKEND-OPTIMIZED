@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -253,5 +254,77 @@ func TestParseErrFile_MalformedLineSkipped(t *testing.T) {
 	// Malformed line must NOT appear as a key
 	if got := GetErrorString("malformed line without colon"); !strings.Contains(got, "Unknown") {
 		t.Errorf("malformed line should be unknown, got %q", got)
+	}
+}
+
+// Phase 4J: simultaneous lookups must remain safe while a missing file is
+// retried. Once the file appears, the next lookup must recover normally.
+func TestPhase4JErrorLookupConcurrentRetry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "error_definition.txt")
+	errFileMu.Lock()
+	previousPath, previousParsed, previousMap := errDefinitionPath, parsedErrFile, errKeyValue
+	errDefinitionPath, parsedErrFile, errKeyValue = path, false, nil
+	errFileMu.Unlock()
+	t.Cleanup(func() {
+		errFileMu.Lock()
+		errDefinitionPath, parsedErrFile, errKeyValue = previousPath, previousParsed, previousMap
+		errFileMu.Unlock()
+	})
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 4; j++ {
+				if got := GetErrorString("87"); got != "Unknown error code 87" {
+					t.Errorf("missing file lookup = %q", got)
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if err := os.WriteFile(path, []byte("87: Hardware emergency\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetErrorString("87"); got != "Hardware emergency" {
+		t.Fatalf("lookup after file returns = %q", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetErrorString("87"); got != "Hardware emergency" {
+		t.Fatalf("successful cache not retained: %q", got)
+	}
+}
+
+func TestPhase4JErrorLookupDoesNotCachePartialFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "error_definition.txt")
+	errFileMu.Lock()
+	previousPath, previousParsed, previousMap := errDefinitionPath, parsedErrFile, errKeyValue
+	errDefinitionPath, parsedErrFile, errKeyValue = path, false, nil
+	errFileMu.Unlock()
+	t.Cleanup(func() {
+		errFileMu.Lock()
+		errDefinitionPath, parsedErrFile, errKeyValue = previousPath, previousParsed, previousMap
+		errFileMu.Unlock()
+	})
+	// Scanner rejects a token larger than its default maximum size.
+	content := "87: partial information\n" + strings.Repeat("x", 128*1024)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetErrorString("87"); got != "Unknown error code 87" || parsedErrFile {
+		t.Fatalf("partial file cached: %q, parsed=%v", got, parsedErrFile)
+	}
+	if err := os.WriteFile(path, []byte("87: correct description\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetErrorString("87"); got != "correct description" {
+		t.Fatalf("repaired file lookup = %q", got)
 	}
 }

@@ -119,7 +119,7 @@ func handleDriverAction(msg channels.DriverAction) {
 				err = ManualJog(device, msg.Direction)
 			} else {
 				jogFeed, parseErr := strconv.ParseFloat(msg.Value, 64)
-				if parseErr != nil || jogFeed < 0 || jogFeed > 20 {
+				if parseErr != nil || !dt.ValidJogFeed(jogFeed) {
 					logger.Error("[MANUAL_JOG] invalid frontend Jog Feed:", msg.Value)
 					statusnotifier.Alarm("Invalid Manual Jog Feed")
 					return
@@ -154,7 +154,12 @@ func handleDriverAction(msg channels.DriverAction) {
 				channels.StepModeComplete() // never leave the step button locked
 				return
 			}
-			pos, _ := strconv.ParseFloat(msg.Value, 64)
+			pos, err := strconv.ParseFloat(msg.Value, 64)
+			if err != nil || math.IsNaN(pos) || math.IsInf(pos, 0) {
+				statusnotifier.Alarm("Invalid step position")
+				channels.StepModeComplete()
+				return
+			}
 			// Step mode is incremental. Its direction comes from the requested
 			// physical direction, and is committed only after the PP move succeeds.
 			if msg.Direction < 0 {
@@ -162,15 +167,13 @@ func handleDriverAction(msg channels.DriverAction) {
 			} else if msg.Direction > 0 {
 				pos = math.Abs(pos)
 			}
-			stepMode(device, pos)
+			if err := stepMode(device, pos); err != nil {
+				logger.Error("[STEP] ", err)
+				statusnotifier.Alarm(err.Error())
+			}
 
 		case channels.SET_RPM:
-			device := getDeviceForAction(msg)
-			if device == nil {
-				return
-			}
-			rpm, _ := strconv.ParseInt(msg.Value, 0, 32)
-			setRpm(device, int(rpm))
+			handleProgramFeed(msg)
 
 		case channels.MOVE_TO_POSITION:
 			device := getDeviceForAction(msg)
@@ -547,4 +550,37 @@ func runEmergency(device *MasterDevice) {
 	PowerOffAll(getMasterDevices())
 	statusnotifier.SocketMessage("emergency_done", "emergency completed")
 	statusnotifier.Alarm("Software Emergency pressed")
+}
+
+// handleProgramFeed keeps SDO acknowledgements separate from manual/zero-ref
+// operations. A failure must retire this program before any next move can run.
+func handleProgramFeed(msg channels.DriverAction) {
+	stamp, emergency := channels.ResetStamp(), channels.EmergencySeq()
+	current := func() bool {
+		return !channels.ResetActive() && !channels.EmergencyActive() &&
+			channels.ResetStamp() == stamp && channels.EmergencySeq() == emergency &&
+			(msg.ProgramRunID == 0 || dt.ExecController.IsCurrent(msg.ProgramRunID))
+	}
+	if !current() { return }
+	feed, err := dt.ParseProgramFeed(msg.Value)
+	if err == nil {
+		d := getDeviceForAction(msg)
+		if d == nil || (msg.DriveName != "" && d.Name != msg.DriveName) {
+			err = fmt.Errorf("feed command: selected drive not found")
+		} else if !motionMu.TryLock() {
+			err = fmt.Errorf("feed command: position motion is busy")
+		} else {
+			if current() { err = setRpm(d, feed) }
+			motionMu.Unlock()
+		}
+	}
+	if !current() { return }
+	if err != nil {
+		statusnotifier.Alarm("Feed setting failed: " + err.Error())
+		if msg.ProgramRunID != 0 && current() { dt.ExecController.Abort() }
+		logger.Error("[FEED] ", err)
+		if msg.ProgramRunID == 0 { channels.NotifyCmdComplete() }
+		return
+	}
+	doneDriverAction()
 }

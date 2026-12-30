@@ -4,8 +4,6 @@ import (
 	"EtherCAT/channels"
 	h "EtherCAT/commands"
 	dt "EtherCAT/datatypes"
-	"errors"
-	"strconv"
 )
 
 //CommandHandler type def
@@ -21,10 +19,10 @@ func CreateHandler() h.Handler {
 func (r CommandHandler) Handle(cmd dt.Command, execContext *dt.ExecutionContext) []dt.ExecutionResult {
 	results := []dt.ExecutionResult{}
 	rpm := cmd.GetValue()
-	v, _ := strconv.ParseInt(rpm, 10, 32)
+	_, err := dt.ParseProgramFeed(rpm)
 
-	if v > 20 {
-		execContext.Err = errors.New("Feed rate value must be within 1 to 20")
+	if err != nil {
+		execContext.Err = err
 		return results
 	}
 

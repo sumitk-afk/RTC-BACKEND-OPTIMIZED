@@ -2,6 +2,7 @@ package motordriver
 
 import (
 	channels "EtherCAT/channels"
+	dt "EtherCAT/datatypes"
 	helper "EtherCAT/helper"
 	"EtherCAT/rotaryabs"
 	logger "EtherCAT/logger"
@@ -134,9 +135,18 @@ func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...flo
 	if len(jogFeedOverride) > 0 {
 		jogFeed = jogFeedOverride[0]
 		jogFeedSource = "MANUAL_UI"
-		if jogFeed < 0 || jogFeed > 20 {
-			return fmt.Errorf("[JOG] invalid Manual UI JogFeed=%.6f; allowed range 0.00..20.00", jogFeed)
-		}
+	}
+	if direction != 1 && direction != -1 {
+		return fmt.Errorf("[JOG] invalid direction %d", direction)
+	}
+	if !dt.ValidJogFeed(jogFeed) {
+		return fmt.Errorf("[JOG] invalid JogFeed; allowed range 0..20")
+	}
+	magnitude, err := scaleFeedVelocity(masterDevice.Device.RPMConst, jogFeed)
+	if err != nil { return err }
+	rpm := int32(direction) * magnitude
+	if !IsPDOActive() || !masterDevice.PdoJogReady {
+		return fmt.Errorf("[JOG] PDO not active or RxPDO not ready — jog is PDO-only in this build")
 	}
 
 	if err := FastPowerOn(masterDevice); err != nil {
@@ -159,14 +169,6 @@ func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...flo
 		return err
 	}
 	notifyDriverStatus("motor_running", "true", masterDevice)
-
-	// Calculate target velocity. RPMConst still comes from Sumit's active-drive
-	// configuration; only the per-command JogFeed source is selectable.
-	rpm := direction * int(float64(masterDevice.Device.RPMConst)*jogFeed)
-
-	if !IsPDOActive() || !masterDevice.PdoJogReady {
-		return fmt.Errorf("[JOG] PDO not active or RxPDO not ready — jog is PDO-only in this build")
-	}
 
 	// Hand the velocity setpoint to the cyclic task in a single atomic write.
 	// Matches old build: SetJogPDOSetpoints(0x000F, 3, rpm) — no software ramp.
@@ -192,7 +194,7 @@ func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...flo
 		" source=", jogFeedSource,
 		" drive=", masterDevice.Name)
 
-	if err := masterDevice.SetJogPDOSetpoints(0x000F, 3, int32(rpm)); err != nil {
+	if err := masterDevice.SetJogPDOSetpoints(0x000F, 3, rpm); err != nil {
 		notifyDriverStatus("motor_running", "false", masterDevice)
 		return fmt.Errorf("[JOG] failed to set PDO setpoints: %w", err)
 	}
@@ -253,6 +255,7 @@ func StopJog(masterDevice *MasterDevice) error {
 // not) is now delegated to masterDevice.Driver.IsTargetReached(sw). The old
 // masterDevice.Device.DriveType string check has been removed.
 func hasTargetReached(masterDevice *MasterDevice) error {
+	if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 	// --- PDO path: Profile Position statusword check ---
 	if masterDevice.PdoPosReady && IsPDOActive() {
 		const (
@@ -276,6 +279,7 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 		// ----------------------------------------------------------
 		handshakeDeadline := time.Now().Add(2 * time.Second)
 		for masterDevice.ppSetpointPending.Load() {
+			if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 			sw := uint16(masterDevice.PDOStatus.Load() & 0xFFFF)
 
 			if sw&bitFault != 0 {
@@ -307,6 +311,7 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 		bit10Cleared := false
 		bit10ClearDeadline := time.Now().Add(500 * time.Millisecond)
 		for time.Now().Before(bit10ClearDeadline) {
+			if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 			sw := uint16(masterDevice.PDOStatus.Load() & 0xFFFF)
 			if sw&bitFault != 0 {
 				return fmt.Errorf("[PDO-PP Phase1.5] drive fault: sw=0x%04X", sw)
@@ -326,6 +331,7 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 		// This is a recoverable condition: the drive ignored the set-point (possibly
 		// because it was in a transient "already at target" state). Return a specific
 		// error so the caller can re-trigger the set-point and retry.
+		if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 		if !bit10Cleared {
 			goal := masterDevice.desiredTargetPosition.Load()
 			actual := masterDevice.PDOPos.Load()
@@ -350,6 +356,7 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 		stableStarted := false
 
 		for {
+			if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 			sw := uint16(masterDevice.PDOStatus.Load() & 0xFFFF)
 
 			// Abort immediately on drive fault (bit3)
@@ -387,6 +394,7 @@ func hasTargetReached(masterDevice *MasterDevice) error {
 						"sw=", fmt.Sprintf("0x%04X", sw),
 						"goal=", goalPulses,
 						"pos=", actualPulses)
+					if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 					return nil
 				}
 			} else {
@@ -428,7 +436,7 @@ func doRotate(masterDevice *MasterDevice, valueinDegree float64) error {
 			return fmt.Errorf("relative move too long for one command: delta=%d", delta)
 		}
 		start := masterDevice.positionForMath()
-		logger.Info("[PDO-PP REL mode4] delta=", delta, " logical=", start, " raw=", masterDevice.PDOPos.Load())
+		logger.Debug("[PDO-PP REL mode4] delta=", delta, " logical=", start, " raw=", masterDevice.PDOPos.Load())
 		return runPositionMove(masterDevice, positionMove{
 			relative:    true,
 			value:       int32(delta),
@@ -443,7 +451,7 @@ func doRotate(masterDevice *MasterDevice, valueinDegree float64) error {
 		return fmt.Errorf("relative target overflow: actual=%d delta=%d goal=%d", actual, delta, goal64)
 	}
 
-	logger.Info("[PDO-PP REL] delta=", delta, " actual=", actual, " goal=", goal64)
+	logger.Debug("[PDO-PP REL] delta=", delta, " actual=", actual, " goal=", goal64)
 	return runPositionGoal(masterDevice, int32(goal64), "REL")
 }
 
@@ -474,7 +482,7 @@ func executeAbsolutePlan(masterDevice *MasterDevice, plan rotaryabs.GoalPlan, ki
 	if !rotaryabs.FitsInt32(delta) {
 		return fmt.Errorf("relative travel overflow: goal=%d now=%d", plan.Goal, now)
 	}
-	logger.Info("[PDO-PP ABS mode4] kind=", kind,
+	logger.Debug("[PDO-PP ABS mode4] kind=", kind,
 		" goal(logical)=", plan.Goal,
 		" planned=", plan.PlanRaw,
 		" now=", now,
@@ -514,6 +522,10 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 // Both relative auxiliary moves and fixed absolute indexing targets use the
 // same drive handshake and safety behavior.
 func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
+	if masterDevice.profileVelocityUncertain.Load() {
+		return fmt.Errorf("profile velocity acknowledgement missing — set a valid feed before positioning")
+	}
+	if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 	// An emergency cancels every move and blocks new ones until Reset. This is
 	// the single choke point for all Profile Position moves (program lines,
 	// Zero Ref, step mode), so a move can never be started by a late-waking
@@ -595,6 +607,16 @@ func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
 	}
 
 	time.Sleep(positionSettleTime)
+	if nativeLiveTransportInhibited() {
+		masterDevice.EnablePosPDO(false)
+		if move.relative {
+			hold := masterDevice.PDOPos.Load()
+			masterDevice.desiredTargetPosition.Store(hold)
+			masterDevice.ppTarget.Store(packPPTarget(hold, false))
+		}
+		notifyDriverStatus("motor_running", "false", masterDevice)
+		return errNativeLiveInhibited
+	}
 	settledPosition := masterDevice.PDOPos.Load()
 	settledResidual := rotaryabs.Abs64(move.expectFinal - masterDevice.positionForMath())
 	logger.Info("[PDO-PP SETTLED] drive=", masterDevice.Name,
@@ -617,7 +639,7 @@ func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
 		masterDevice.desiredTargetPosition.Store(settledPosition)
 		masterDevice.ppTarget.Store(packPPTarget(settledPosition, false))
 	}
-	logger.Info("[POST-REACH] phase=PP_DISABLED drive=", masterDevice.Name,
+	logger.Debug("[POST-REACH] phase=PP_DISABLED drive=", masterDevice.Name,
 		" goal=", goal, " actual=", masterDevice.PDOPos.Load())
 
 	notifyDriverStatus("motor_running", "false", masterDevice)
@@ -631,8 +653,10 @@ func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
 		return clampErr
 	}
 
+	if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 	logger.Info("[PDO-PP] rotation completed successfully targetKind=", targetKind,
 		" goal=", goal, " final=", masterDevice.PDOPos.Load())
+	if nativeLiveTransportInhibited() { return errNativeLiveInhibited }
 
 	return nil
 }

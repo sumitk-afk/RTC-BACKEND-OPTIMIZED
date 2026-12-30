@@ -182,6 +182,7 @@ func StartSerialListener() {
 	go piCableWatch()
 
 	backoff := reopenBackoffMin
+	var notice helper.PeripheralRetryNotice
 	for {
 		opened, err := runSerialSession(profile)
 		portHealthy.Store(false)
@@ -199,22 +200,25 @@ func StartSerialListener() {
 
 		// If the device opened successfully, this was a live-session fault,
 		// not a repeated open failure. Reconnect quickly instead of carrying
-		// forward an old 15-second exponential backoff window.
+		// forward an old exponential backoff window. Cable recovery and
+		// alarm handling remain in runSerialSession/notePiCableBack.
 		if opened {
 			backoff = reopenBackoffMin
+			notice.Reset()
 		}
 
-		logger.Error("[RS232] Session ended, will retry:", err)
+		// Keep the original reconnect and cable-alarm timing. Only duplicate
+		// session-error log writes are suppressed, not the error handling.
+		if logFailure, skipped := notice.Failure(time.Now(), err); logFailure {
+			logger.Error(fmt.Sprintf("[RS232] Session ended, will retry: %v (delay=%s, duplicate logs suppressed=%d)", err, backoff, skipped))
+		}
 		time.Sleep(backoff)
 
 		// Exponential backoff is only for the case where /dev/ttyUSB0 cannot
 		// be opened at all (adapter unplugged / not enumerated). A session that
 		// had opened is always retried from the minimum delay above.
 		if !opened && backoff < reopenBackoffMax {
-			backoff *= 2
-			if backoff > reopenBackoffMax {
-				backoff = reopenBackoffMax
-			}
+			backoff = helper.NextPeripheralRetryDelay(backoff, reopenBackoffMax)
 		}
 	}
 }

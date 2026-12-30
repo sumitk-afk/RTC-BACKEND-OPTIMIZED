@@ -19,8 +19,9 @@ var (
 )
 
 // GetErrorString returns the description for the given error code id.
-// Thread-safe: protected by errFileMu so concurrent callers during startup
-// do not race on parsedErrFile or errKeyValue.
+// Keep the lookup under the same lock as parsing. In particular, a failed
+// parse leaves parsedErrFile false, so the next caller may replace the map.
+// A successful parse is cached as before; a failed parse is still retried.
 func GetErrorString(id string) string {
 	errFileMu.Lock()
 	if !parsedErrFile {
@@ -29,26 +30,28 @@ func GetErrorString(id string) string {
 			logger.Error(err)
 		}
 	}
+	description, ok := errKeyValue[id]
 	errFileMu.Unlock()
 
-	if _, ok := errKeyValue[id]; !ok {
+	if !ok {
 		return "Unknown error code " + id
 	}
-	return errKeyValue[id]
+	return description
 }
 
 func parseErrFile() error {
-	errKeyValue = make(map[string]string)
 	path := errDefinitionPath
 	if path == "" {
 		path = helper.AppendWDPath("/configs/error_definition.txt")
 	}
 	file, err := os.Open(path)
 	if err != nil {
+		errKeyValue = nil
 		return err
 	}
 	defer file.Close()
 
+	parsed := make(map[string]string)
 	scanner := bufio.NewScanner(file)
 	scanner.Split(bufio.ScanLines)
 
@@ -69,8 +72,13 @@ func parseErrFile() error {
 			logger.Error("err_definition_parser: malformed line (no colon separator):", line)
 			continue
 		}
-		errKeyValue[strings.TrimSpace(splitted[0])] = strings.TrimSpace(splitted[1])
+		parsed[strings.TrimSpace(splitted[0])] = strings.TrimSpace(splitted[1])
 	}
+	if err := scanner.Err(); err != nil {
+		errKeyValue = nil
+		return err
+	}
+	errKeyValue = parsed
 	parsedErrFile = true
 	return nil
 }

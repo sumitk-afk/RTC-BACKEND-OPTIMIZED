@@ -332,6 +332,9 @@ typedef struct {
     uint64_t applied_sequence;
     int inhibited;
     int inhibit_reason;
+    /* First lease inhibit only; recorded by native owner, diagnostic only. */
+    uint64_t inhibit_lease_source_ns, inhibit_lease_observed_ns;
+    uint64_t inhibit_lease_sequence, inhibit_lease_cycle;
 } PdoNativeTestStats;
 
 PdoNativeTest *pdo_native_test_create(ec_master_t *master, unsigned int count);

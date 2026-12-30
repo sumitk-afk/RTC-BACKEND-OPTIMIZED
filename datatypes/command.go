@@ -2,6 +2,8 @@ package datatypes
 
 import (
 	"strconv"
+	"fmt"
+	"math"
 	"strings"
 )
 
@@ -109,4 +111,20 @@ type Execution struct {
 //YamlConfig root
 type YamlConfig struct {
 	Execution Execution
+}
+
+// ParseProgramFeed is the shared integer F-word contract for program and
+// driver-action paths. Always parse decimal (F010 is ten, not octal).
+func ParseProgramFeed(value string) (int, error) {
+	feed, err := strconv.ParseInt(value, 10, 32)
+	if err != nil || feed < 1 || feed > 20 {
+		return 0, fmt.Errorf("Feed rate value must be within 1 to 20")
+	}
+	return int(feed), nil
+}
+
+// ValidJogFeed preserves the manual speedometer's fractional 0..20 range.
+// Zero is a valid no-motion jog setpoint, not a valid profile-position feed.
+func ValidJogFeed(feed float64) bool {
+	return !math.IsNaN(feed) && !math.IsInf(feed, 0) && feed >= 0 && feed <= 20
 }

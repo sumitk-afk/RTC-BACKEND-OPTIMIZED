@@ -181,7 +181,7 @@ func sendECSFinSignal(device *MasterDevice) error {
 	// 1. PDO PATH (Delegated to Hardware Interface)
 	// ==========================================
 	if IsPDOActive() {
-		logger.Info("[PDO] sendECSFinSignal: Delegating to active MotorDriver interface")
+		logger.Debug("[PDO] sendECSFinSignal: Delegating to active MotorDriver interface")
 
 		// FIX (Bug 3): Hard error instead of GetMotorDriver() fallback.
 		// On a mixed-axis setup the fallback would send the finish signal

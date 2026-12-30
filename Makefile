@@ -54,11 +54,18 @@ main: c
 ## all: build C wrapper, plugins, and main app
 all: c plugins main
 
-## exec: stop service and execute compiled app
+# The validated single-axis A6 configuration uses the native PDO worker.
+# For other drive configurations, explicitly use make exec PDO_WORKER=legacy.
+PDO_WORKER ?= native-live
+
+## exec: stop service and execute compiled app (native-live PDO by default)
 exec:
+	@case "$(PDO_WORKER)" in native-live|legacy) ;; *) echo "Invalid PDO_WORKER: use native-live or legacy"; exit 1 ;; esac
 	sudo systemctl stop jamun || true
 	sleep 2
-	sudo env LD_LIBRARY_PATH=$(PWD):$(APP_DIR):$(ETHERLAB_LIB) GOGC=500 chrt -f 80 ./$(APP_NAME) || true
+	@if pgrep -x "$(APP_NAME)" >/dev/null; then echo ">>> Jamun already running. Stop the existing instance before launching."; exit 1; fi
+	@echo ">>> Starting Jamun: PDO_WORKER=$(PDO_WORKER), application scheduling=SCHED_OTHER"
+	sudo env LD_LIBRARY_PATH="$(PWD):$(APP_DIR):$(ETHERLAB_LIB)" GOGC=500 JAMUN_PDO_WORKER="$(PDO_WORKER)" chrt -o 0 ./$(APP_NAME) || true
 	@# Only when Install / Restore was actually requested (or an install was
 	@# interrupted) - a downloaded update alone is never installed on exit.
 	@if [ -f /mnt/app/jamun/updates/install_requested ] || [ -f /mnt/app/jamun/updates/pending_rollback ] || \
@@ -154,6 +161,7 @@ package: all
 	mkdir -p "$(dir_path)/configs"
 	cp ./configs/M700.yml "$(dir_path)/configs/"
 	cp ./configs/a6minas.yml "$(dir_path)/configs/"
+	cp ./configs/a6minas_bf.yml "$(dir_path)/configs/"
 	cp ./configs/device-configuration.yml "$(dir_path)/configs/"
 	cp ./configs/error_definition.txt "$(dir_path)/configs/"
 	cp ./configs/execution.yml "$(dir_path)/configs/"

@@ -99,6 +99,7 @@ func runBPFPoller(ctx context.Context) {
 	logger.Info("[BPF] Wiring: 1.1=X0(ignored) 2.1=X1(LSB) 1.4=X2 2.4=X3 3.1=X4(MSB)")
 
 	prevSignal := "0000"
+	var notice helper.PeripheralRetryNotice
 
 	for {
 		if !waitForBPFPoll(ctx, bpfPollMs*time.Millisecond) {
@@ -111,11 +112,19 @@ func runBPFPoller(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			logger.Warn("[BPF] Modbus read error:", err, "— retrying in 5s")
+			// Preserve the existing 5-second, cancellable retry and the
+			// last observed trigger. Limit duplicate warnings only.
+			if logFailure, skipped := notice.Failure(time.Now(), err); logFailure {
+				logger.Warn(fmt.Sprintf("[BPF] Modbus read error: %v — retrying in 5s (duplicate logs suppressed=%d)", err, skipped))
+			}
 			if !waitForBPFPoll(ctx, 5*time.Second) {
 				return
 			}
 			continue
+		}
+
+		if recovered, skipped := notice.Reset(); recovered {
+			logger.Info(fmt.Sprintf("[BPF] Modbus communication recovered (duplicate logs suppressed=%d)", skipped))
 		}
 
 		// ── Extract 4-bit signal dropping X0 (terminal 1.1, always 1) ────

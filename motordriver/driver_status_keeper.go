@@ -4,7 +4,6 @@ import (
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	settings "EtherCAT/settings"
-	"fmt"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -175,7 +174,7 @@ func isMotionBlockedByPotNotLimit(driverStatus driverCurrentStatus, requestedDir
 }
 
 func currentDriverPosition(device *MasterDevice, currPos float64) {
-	driverStatus := channels.DriverStatus{DriveName: device.Name, Data: fmt.Sprintf("%.3f", currPos), Event: "current_position"}
+	driverStatus := channels.DriverStatus{DriveName: device.Name, Data: strconv.FormatFloat(currPos, 'f', 3, 64), Event: "current_position"}
 	// Non-blocking send: if the channel has buffer space or a receiver
 	// ready, this behaves exactly like an unconditional send always did.
 	// If nobody is listening and the channel is unbuffered or full, this
@@ -198,10 +197,27 @@ func notifyDriverStatus(event EventType, data string, device *MasterDevice) {
 	// on <-driveStatusUpdated — the listener would never send on that
 	// channel and the caller would stall indefinitely.
 	driverStatus := channels.DriverStatus{DriveName: device.Name, Data: data, Event: string(event)}
-	select {
-	case channels.BroadCastDriveStatusChannel <- driverStatus:
-	case <-time.After(statusReplyTimeout):
+	if !enqueueDriverStatus(channels.BroadCastDriveStatusChannel, driverStatus, statusReplyTimeout) {
 		logger.Warn("[STATUS] status queue full - dropped ", string(event))
+	}
+}
+
+// enqueueDriverStatus avoids creating a timer for the normal, immediately
+// writable queue. Under backpressure the original bounded-wait policy applies;
+// stop the timer if a receiver accepts the message before the deadline.
+func enqueueDriverStatus(queue chan<- channels.DriverStatus, status channels.DriverStatus, timeout time.Duration) bool {
+	select {
+	case queue <- status:
+		return true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case queue <- status:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -216,15 +232,16 @@ func notifyDriverStatusWithWait(event EventType, data string, device *MasterDevi
 	defer waitForDriveStatusUpdate.Store(false)
 	reply := driveStatusUpdated // the channel of THIS listener, even if Reset replaces it
 	driverStatus := channels.DriverStatus{DriveName: device.Name, Data: data, Event: string(event)}
-	select {
-	case channels.BroadCastDriveStatusChannel <- driverStatus:
-	case <-time.After(statusReplyTimeout):
+	if !enqueueDriverStatus(channels.BroadCastDriveStatusChannel, driverStatus, statusReplyTimeout) {
 		logger.Warn("[STATUS] status queue full - dropped ", string(event))
 		return
 	}
+	// The confirmation protocol and timeout are unchanged.
+	timer := time.NewTimer(statusReplyTimeout)
+	defer timer.Stop()
 	select {
 	case <-reply:
-	case <-time.After(statusReplyTimeout):
+	case <-timer.C:
 		logger.Warn("[STATUS] no confirmation for ", string(event), " - continuing")
 	}
 }

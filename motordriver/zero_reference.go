@@ -224,7 +224,7 @@ func moveToZero(device *MasterDevice) error {
 	// sets for manual jog speed.
 	logger.Info("[PDO-ZERO] setting homing speed. zeroRefFeed:", zeroRefFeed)
 	if err := setRpm(device, zeroRefFeed); err != nil {
-		logger.Warn("[PDO-ZERO] Could not set homing speed:", err)
+		return fmt.Errorf("zero reference: could not set homing speed: %w", err)
 	}
 
 	// Use the exact same single-command PP executor as absolute program moves.

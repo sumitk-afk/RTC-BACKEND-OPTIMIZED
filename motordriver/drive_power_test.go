@@ -38,6 +38,8 @@ package motordriver
 // MOTORDRIVER_FOLLOWUP.md.
 
 import (
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -1132,5 +1134,100 @@ func TestGetSize_EmptyDataType_FallsBackToUint8Size(t *testing.T) {
 	u8 := uint64(getSize(ethercatDevice.Step{DataType: "U8"}))
 	if empty != u8 {
 		t.Errorf("empty DataType: got size %d, want fallback to U8 size %d", empty, u8)
+	}
+}
+
+// Phase 4J: the cheaper numeric formatter must preserve the exact existing
+// channel payload (including rounding, signed zero and special values).
+func TestPhase4JPositionStatusFormatting(t *testing.T) {
+	previous := channels.BroadCastDriveStatusChannel
+	queue := make(chan channels.DriverStatus, 1)
+	channels.BroadCastDriveStatusChannel = queue
+	t.Cleanup(func() { channels.BroadCastDriveStatusChannel = previous })
+
+	for _, pos := range []float64{0, math.Copysign(0, -1), 45.5, 1.2345, -1.2345, 359.9999, 1e20, math.Inf(1), math.Inf(-1), math.NaN()} {
+		for _, axis := range []string{"A", "B"} {
+			currentDriverPosition(stubDevice(axis), pos)
+			select {
+			case got := <-queue:
+				want := channels.DriverStatus{DriveName: axis, Event: "current_position", Data: fmt.Sprintf("%.3f", pos)}
+				if got != want {
+					t.Fatalf("position %v: got %+v, want %+v", pos, got, want)
+				}
+			default:
+				t.Fatalf("position %v not sent", pos)
+			}
+		}
+	}
+}
+
+func TestPhase4JStatusQueueFastPath(t *testing.T) {
+	queue := make(chan channels.DriverStatus, 1)
+	status := channels.DriverStatus{DriveName: "A", Event: "mode", Data: "ABS"}
+	if allocations := testing.AllocsPerRun(100, func() {
+		if !enqueueDriverStatus(queue, status, time.Second) {
+			t.Fatal("send failed with available space")
+		}
+		if got := <-queue; got != status {
+			t.Fatalf("got %+v, want %+v", got, status)
+		}
+	}); allocations != 0 {
+		t.Fatalf("ready-queue enqueue allocates: %v allocations/op", allocations)
+	}
+}
+
+func TestPhase4JStatusQueueBackpressure(t *testing.T) {
+	queue := make(chan channels.DriverStatus, 1)
+	first := channels.DriverStatus{DriveName: "A", Event: "mode", Data: "ABS"}
+	second := channels.DriverStatus{DriveName: "B", Event: "mode", Data: "REL"}
+	queue <- first
+	if enqueueDriverStatus(queue, second, 10*time.Millisecond) {
+		t.Fatal("full queue reported success")
+	}
+	if got := <-queue; got != first {
+		t.Fatalf("queued status was overwritten: %+v", got)
+	}
+	queue <- first
+	drained := make(chan channels.DriverStatus, 1)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		drained <- <-queue
+	}()
+	if !enqueueDriverStatus(queue, second, time.Second) {
+		t.Fatal("send failed after queue space became available")
+	}
+	if got := <-drained; got != first {
+		t.Fatalf("order changed: got %+v before %+v", got, second)
+	}
+	if got := <-queue; got != second {
+		t.Fatalf("retried message changed: %+v", got)
+	}
+}
+
+func BenchmarkPhase4JStatusQueue(b *testing.B) {
+	queue := make(chan channels.DriverStatus, 1)
+	status := channels.DriverStatus{DriveName: "A", Event: "mode", Data: "ABS"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !enqueueDriverStatus(queue, status, time.Second) {
+			b.Fatal("enqueue failed")
+		}
+		<-queue
+	}
+}
+
+func BenchmarkPhase4JStatusQueueLegacy(b *testing.B) {
+	queue := make(chan channels.DriverStatus, 1)
+	status := channels.DriverStatus{DriveName: "A", Event: "mode", Data: "ABS"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		select {
+		case queue <- status:
+		case <-time.After(time.Second):
+			b.Fatal("enqueue failed")
+		}
+		<-queue
 	}
 }

@@ -18,6 +18,8 @@ import (
 // ─── ConnectedClientList / removeClient ──────────────────────────────────────
 
 func resetClients() {
+	clientsMu.Lock()
+	defer clientsMu.Unlock()
 	connectedClients = ConnectedClientList{}
 }
 
@@ -304,15 +306,14 @@ func TestSocketEventsCreator_RegistersHandlersWithoutPanic(t *testing.T) {
 // Screens connecting/disconnecting while messages are sent must not corrupt
 // the list or skip a screen (run with -race).
 func TestConnectedClients_ConcurrentAddRemoveAndSend(t *testing.T) {
+	resetClients()
 	var wg sync.WaitGroup
 	for i := 0; i < 200; i++ {
 		wg.Add(2)
 		id := fmt.Sprintf("c%d", i)
 		go func() {
 			defer wg.Done()
-			clientsMu.Lock()
-			connectedClients.Clients = append(connectedClients.Clients, Client{ID: id})
-			clientsMu.Unlock()
+			addClient(Client{ID: id})
 			removeClient(id)
 		}()
 		go func() {
@@ -324,5 +325,53 @@ func TestConnectedClients_ConcurrentAddRemoveAndSend(t *testing.T) {
 	wg.Wait()
 	if n := len(snapshotClients()); n != 0 {
 		t.Fatalf("%d clients left after all were removed", n)
+	}
+}
+
+// A broadcast already in flight must retain its original membership and
+// ordering even when another goroutine connects or disconnects.
+func TestPhase4IClientSnapshotStableAcrossMembershipChanges(t *testing.T) {
+	resetClients()
+	t.Cleanup(resetClients)
+	addClient(Client{ID: "A"})
+	addClient(Client{ID: "B"})
+	addClient(Client{ID: "C"})
+	before := snapshotClients()
+
+	removeClient("B")
+	addClient(Client{ID: "D"})
+	after := snapshotClients()
+	if len(before) != 3 || before[0].ID != "A" || before[1].ID != "B" || before[2].ID != "C" {
+		t.Fatalf("old snapshot changed: %+v", before)
+	}
+	if len(after) != 3 || after[0].ID != "A" || after[1].ID != "C" || after[2].ID != "D" {
+		t.Fatalf("new snapshot has wrong membership: %+v", after)
+	}
+}
+
+func TestPhase4IClientSnapshotAllocations(t *testing.T) {
+	resetClients()
+	t.Cleanup(resetClients)
+	addClient(Client{ID: "A"})
+	addClient(Client{ID: "B"})
+	if got := testing.AllocsPerRun(1000, func() {
+		if len(snapshotClients()) != 2 {
+			panic("incorrect snapshot length")
+		}
+	}); got != 0 {
+		t.Fatalf("snapshot allocations = %v, want 0", got)
+	}
+}
+
+func BenchmarkPhase4IClientSnapshot(b *testing.B) {
+	resetClients()
+	b.Cleanup(resetClients)
+	for i := 0; i < 4; i++ {
+		addClient(Client{ID: fmt.Sprint(i)})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = snapshotClients()
 	}
 }
